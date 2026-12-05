@@ -1,0 +1,175 @@
+"""Core data model (see docs/CICD_Pipeline_Stabilizer_Plan.pdf, section 9).
+
+Phase 0 creates the tables; later phases fill them. Embeddings, test results and users
+arrive in the phases that need them.
+"""
+
+import enum
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base, JSONType, Timestamps, UUIDPk
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class IncidentStatus(enum.StrEnum):
+    NEW = "new"
+    ANALYZING = "analyzing"
+    AWAITING_REVIEW = "awaiting_review"
+    APPROVED = "approved"
+    PR_OPEN = "pr_open"
+    RESOLVED = "resolved"
+    REJECTED = "rejected"
+    FAILED = "failed"
+
+
+class FailureCategory(enum.StrEnum):
+    CODE_BUG = "code_bug"
+    FLAKY_TEST = "flaky_test"
+    DEPENDENCY = "dependency"
+    PIPELINE_CONFIG = "pipeline_config"
+    LINT = "lint"
+    INFRA = "infra"
+    BUILD_TOOLING = "build_tooling"
+    UNKNOWN = "unknown"
+
+
+class WebhookDelivery(UUIDPk, Base):
+    """Every webhook we accept, stored raw. Gives idempotency and a replay/debug trail."""
+
+    __tablename__ = "webhook_deliveries"
+
+    provider: Mapped[str] = mapped_column(String(32))
+    delivery_id: Mapped[str] = mapped_column(String(128), unique=True)
+    event: Mapped[str] = mapped_column(String(64), index=True)
+    action: Mapped[str | None] = mapped_column(String(64))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    processing_error: Mapped[str | None] = mapped_column(Text)
+
+
+class Repository(UUIDPk, Timestamps, Base):
+    __tablename__ = "repositories"
+
+    provider: Mapped[str] = mapped_column(String(32), default="github")
+    owner: Mapped[str] = mapped_column(String(255))
+    name: Mapped[str] = mapped_column(String(255))
+    default_branch: Mapped[str] = mapped_column(String(255), default="main")
+    installation_id: Mapped[int | None] = mapped_column(BigInteger)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    settings: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+
+    runs: Mapped[list["PipelineRun"]] = relationship(back_populates="repository")
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+
+class PipelineRun(UUIDPk, Timestamps, Base):
+    __tablename__ = "pipeline_runs"
+
+    repository_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"))
+    provider_run_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    run_attempt: Mapped[int] = mapped_column(Integer, default=1)
+    workflow_name: Mapped[str] = mapped_column(String(255))
+    commit_sha: Mapped[str] = mapped_column(String(64))
+    branch: Mapped[str | None] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(32))
+    conclusion: Mapped[str | None] = mapped_column(String(32))
+    url: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    repository: Mapped[Repository] = relationship(back_populates="runs")
+    failures: Mapped[list["FailureEvent"]] = relationship(back_populates="run")
+
+
+class FailureEvent(UUIDPk, Timestamps, Base):
+    __tablename__ = "failure_events"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipeline_runs.id", ondelete="CASCADE"))
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("incidents.id", ondelete="SET NULL"))
+    job_name: Mapped[str] = mapped_column(String(255))
+    step_name: Mapped[str | None] = mapped_column(String(255))
+    log_path: Mapped[str | None] = mapped_column(Text)
+    error_signature: Mapped[str | None] = mapped_column(Text)
+    fingerprint: Mapped[str | None] = mapped_column(String(64), index=True)
+
+    run: Mapped[PipelineRun] = relationship(back_populates="failures")
+
+
+class Incident(UUIDPk, Timestamps, Base):
+    __tablename__ = "incidents"
+
+    repository_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"))
+    fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(32), default=IncidentStatus.NEW, index=True)
+    category: Mapped[str | None] = mapped_column(String(32))
+    confidence: Mapped[float | None] = mapped_column(Float)
+    summary: Mapped[str | None] = mapped_column(Text)
+    root_cause: Mapped[str | None] = mapped_column(Text)
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    thread_id: Mapped[str | None] = mapped_column(String(128))  # LangGraph checkpoint thread
+
+    patches: Mapped[list["PatchProposal"]] = relationship(back_populates="incident")
+
+
+class PatchProposal(UUIDPk, Timestamps, Base):
+    __tablename__ = "patch_proposals"
+
+    incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    diff: Mapped[str] = mapped_column(Text)
+    rationale: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    risk_level: Mapped[str | None] = mapped_column(String(16))
+    files_changed: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    validation_status: Mapped[str] = mapped_column(String(16), default="pending")
+    validation_output: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(String(128))
+    prompt_version: Mapped[str | None] = mapped_column(String(32))
+    tokens_used: Mapped[int | None] = mapped_column(Integer)
+
+    incident: Mapped[Incident] = relationship(back_populates="patches")
+
+
+class Approval(UUIDPk, Timestamps, Base):
+    __tablename__ = "approvals"
+
+    patch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patch_proposals.id", ondelete="CASCADE"))
+    actor: Mapped[str] = mapped_column(String(255))
+    decision: Mapped[str] = mapped_column(String(16))  # approve / reject / regenerate
+    feedback: Mapped[str | None] = mapped_column(Text)
+    edited_diff: Mapped[str | None] = mapped_column(Text)
+
+
+class PullRequest(UUIDPk, Timestamps, Base):
+    __tablename__ = "pull_requests"
+
+    incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"))
+    patch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patch_proposals.id", ondelete="CASCADE"))
+    provider_pr_number: Mapped[int] = mapped_column(Integer)
+    url: Mapped[str] = mapped_column(Text)
+    branch: Mapped[str] = mapped_column(String(255))
+    ci_status: Mapped[str | None] = mapped_column(String(32))
+    merged: Mapped[bool] = mapped_column(Boolean, default=False)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    actor: Mapped[str] = mapped_column(String(255))
+    action: Mapped[str] = mapped_column(String(64))
+    target: Mapped[str | None] = mapped_column(String(255))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)

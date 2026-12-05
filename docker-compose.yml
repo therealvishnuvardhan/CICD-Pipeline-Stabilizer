@@ -1,0 +1,90 @@
+name: stabilizer
+
+x-backend: &backend
+  build: ./backend
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql+psycopg://stabilizer:stabilizer@db:5432/stabilizer
+    REDIS_URL: redis://redis:6379/0
+  volumes:
+    - ./backend:/app
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: stabilizer
+      POSTGRES_PASSWORD: stabilizer
+      POSTGRES_DB: stabilizer
+    ports:
+      - "5433:5432"  # 5433 on the host to avoid clashing with a local Postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stabilizer"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  migrate:
+    <<: *backend
+    command: alembic upgrade head
+    restart: "no"
+
+  api:
+    <<: *backend
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *backend
+    command: celery -A workers.celery_app worker --loglevel=INFO --concurrency=2
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build: ./frontend
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      WATCHPACK_POLLING: "true"  # file watching through Windows bind mounts
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      - api
+
+  # Forwards GitHub webhooks to the local API. Start with: docker compose --profile tunnel up
+  smee:
+    image: node:22-alpine
+    profiles: ["tunnel"]
+    environment:
+      SMEE_URL: ${SMEE_URL:-}
+    command: >-
+      sh -c 'if [ -z "$$SMEE_URL" ]; then echo "Set SMEE_URL in .env (create one at https://smee.io/new)"; exit 1; fi;
+      npx --yes smee-client --url "$$SMEE_URL" --target http://api:8000/webhooks/github'
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
