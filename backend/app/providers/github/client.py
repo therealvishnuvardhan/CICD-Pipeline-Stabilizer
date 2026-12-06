@@ -80,15 +80,24 @@ class GitHubClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _get(self, path: str, **params: Any) -> httpx.Response:
-        res = self._http.get(path, params=params or None)
+    @staticmethod
+    def _check(res: httpx.Response) -> httpx.Response:
         if res.status_code >= 400:
             try:
-                message = res.json().get("message", res.text)
+                body = res.json()
+                message = body.get("message", res.text)
+                if errors := body.get("errors"):
+                    message += f" {errors}"
             except ValueError:
                 message = res.text[:200]
             raise GitHubError(res.status_code, message)
         return res
+
+    def _get(self, path: str, **params: Any) -> httpx.Response:
+        return self._check(self._http.get(path, params=params or None))
+
+    def _send(self, method: str, path: str, body: dict[str, Any] | None = None) -> httpx.Response:
+        return self._check(self._http.request(method, path, json=body))
 
     # --- repositories ---------------------------------------------------------------------------
 
@@ -174,3 +183,69 @@ class GitHubClient:
         if res.status_code >= 400:
             raise GitHubError(res.status_code, res.text[:200])
         return res.text
+
+    # --- write side (Phase 3) --------------------------------------------------------------------
+
+    def get_branch_head(self, repo: RepoRef, branch: str) -> str:
+        data = self._get(f"/repos/{repo.full_name}/git/ref/heads/{branch}").json()
+        return str(data["object"]["sha"])
+
+    def commit_files(self, repo: RepoRef, base_sha: str, files: dict[str, str], message: str) -> str:
+        """Create one commit on top of `base_sha` containing `files` (path -> full content). Returns its sha."""
+        base_tree = self._get(f"/repos/{repo.full_name}/git/commits/{base_sha}").json()["tree"]["sha"]
+        tree = self._send(
+            "POST",
+            f"/repos/{repo.full_name}/git/trees",
+            {
+                "base_tree": base_tree,
+                "tree": [{"path": p, "mode": "100644", "type": "blob", "content": c} for p, c in files.items()],
+            },
+        ).json()["sha"]
+        commit = self._send(
+            "POST", f"/repos/{repo.full_name}/git/commits", {"message": message, "tree": tree, "parents": [base_sha]}
+        ).json()
+        return str(commit["sha"])
+
+    def set_branch(self, repo: RepoRef, branch: str, sha: str) -> None:
+        """Point `branch` at `sha`, creating it if needed. Only ever used for the tool's own fix branches."""
+        try:
+            self._send("POST", f"/repos/{repo.full_name}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+        except GitHubError as exc:
+            if exc.status != 422:  # 422 = already exists
+                raise
+            self._send("PATCH", f"/repos/{repo.full_name}/git/refs/heads/{branch}", {"sha": sha, "force": True})
+
+    def find_open_pull_request(self, repo: RepoRef, head_branch: str) -> dict[str, Any] | None:
+        prs = self._get(f"/repos/{repo.full_name}/pulls", head=f"{repo.owner}:{head_branch}", state="open").json()
+        return prs[0] if prs else None
+
+    def create_pull_request(self, repo: RepoRef, head: str, base: str, title: str, body: str) -> dict[str, Any]:
+        data: dict[str, Any] = self._send(
+            "POST",
+            f"/repos/{repo.full_name}/pulls",
+            {"head": head, "base": base, "title": title, "body": body, "maintainer_can_modify": True},
+        ).json()
+        return data
+
+    def update_pull_request(self, repo: RepoRef, number: int, title: str, body: str) -> dict[str, Any]:
+        data: dict[str, Any] = self._send(
+            "PATCH", f"/repos/{repo.full_name}/pulls/{number}", {"title": title, "body": body}
+        ).json()
+        return data
+
+    def add_labels(self, repo: RepoRef, number: int, labels: list[str]) -> None:
+        self._send("POST", f"/repos/{repo.full_name}/issues/{number}/labels", {"labels": labels})
+
+    def get_pull_request(self, repo: RepoRef, number: int) -> dict[str, Any]:
+        data: dict[str, Any] = self._get(f"/repos/{repo.full_name}/pulls/{number}").json()
+        return data
+
+    def get_check_runs(self, repo: RepoRef, sha: str) -> list[dict[str, Any]]:
+        data = self._get(f"/repos/{repo.full_name}/commits/{sha}/check-runs", per_page=100).json()
+        return [
+            {"name": c["name"], "status": c["status"], "conclusion": c.get("conclusion")}
+            for c in data.get("check_runs", [])
+        ]
+
+    def rerun_failed_jobs(self, repo: RepoRef, run_id: int) -> None:
+        self._send("POST", f"/repos/{repo.full_name}/actions/runs/{run_id}/rerun-failed-jobs")

@@ -5,14 +5,15 @@ after you approve it in the UI — commits it to a branch and opens a pull reque
 
 Full plan: [docs/CICD_Pipeline_Stabilizer_Plan.pdf](docs/CICD_Pipeline_Stabilizer_Plan.pdf)
 
-**Status: Phase 2 done.**
+**Status: Phase 3 done (MVP).**
 
 | Phase | What works |
 |---|---|
 | 0 Foundations | Docker stack, signed GitHub webhooks, Redis queue, workers, database |
 | 1 Detection & triage | Failed runs are fetched from GitHub (webhook, polling fallback, or "analyse by URL"); logs are cleaned, **secrets redacted**, the failing step and error lines extracted; repeat failures are grouped into one incident; live UI for incidents and repositories |
 | 2 Agent | A LangGraph agent on Gemini classifies the failure, reads the repository with tools, writes a minimal patch and checks that it applies (retrying with the error if not). Infra/flaky failures get a recommendation instead of a patch. Eval set + runner |
-| 3 Next | Approve in the UI, then branch, commit and pull request |
+| 3 Review & PR | The agent pauses for review. Approve (optionally after editing the patch in a side-by-side editor), request changes with feedback, or reject. Approval creates a `stabilizer/fix-…` branch with one commit and opens a labelled PR; its CI result and merge are tracked, and a merge resolves the incident. Optional GitHub sign-in, audit trail, Slack/Discord notifications |
+| 4 Next | Sandbox validation (run the tests against the patch before review), more evals |
 
 ## Stack
 
@@ -43,8 +44,11 @@ Docker Desktop, plus (for running things outside Docker) [uv](https://docs.astra
 cp .env.example .env
 ```
 Fill in at least:
-- `GITHUB_TOKEN` — a fine-grained token with **Actions: read** and **Contents: read** on the repos to watch.
+- `GITHUB_TOKEN` — a fine-grained token on the repos to watch, with
+  **Actions: read & write** (logs, re-running jobs), **Contents: read & write** (commits on fix branches),
+  **Pull requests: read & write**, **Checks: read** and **Metadata: read**.
   Needed even for public repos: GitHub only serves job logs to authenticated requests.
+  The tool only ever writes to its own `stabilizer/…` branches; it never pushes to your main branch.
 - `GITHUB_WEBHOOK_SECRET` — any long random string: `python -c "import secrets; print(secrets.token_hex(32))"`
 - `GEMINI_API_KEY` — from https://aistudio.google.com/apikey
 - `SMEE_URL` — create a channel at https://smee.io/new (forwards GitHub webhooks to your machine)
@@ -74,7 +78,7 @@ If the default model isn't available to you, change `GEMINI_MODEL_FAST` / `GEMIN
    - Payload URL: your `SMEE_URL`
    - Content type: `application/json`
    - Secret: your `GITHUB_WEBHOOK_SECRET`
-   - Events: *Let me select individual events* → **Workflow runs**
+   - Events: *Let me select individual events* → **Workflow runs**, **Pull requests**, **Check suites**
 3. Break the build (see `sample-repos/BREAKAGES.md`) and push.
 4. The worker log shows `pipeline.failure_detected` with the repo, run and commit:
    ```bash
@@ -89,7 +93,28 @@ The failure shows up under **Incidents** within seconds, with the failing step a
 excerpt. If `GEMINI_API_KEY` is set, the agent starts automatically (`AUTO_ANALYZE=true`): watch its
 steps live on the incident page, then read the diagnosis and the proposed patch.
 
-### 7. Measure the agent (evals)
+### 7. Review and open the pull request
+On the incident page:
+- **Approve & open PR**: commits the patch on top of the failing branch's current head to a new
+  `stabilizer/fix-<incident>-v<n>` branch and opens a pull request (labelled `ci-stabilizer`) whose
+  description has the root cause, log excerpt and test plan. If someone changed the same files on
+  that branch in the meantime, it stops and tells you instead of overwriting their work.
+- **Edit before approving**: opens the patch in a side-by-side editor. Your edits go through the same
+  safety checks (no secret files, size limits) before they are committed.
+- **Request changes**: sends your feedback to the agent, which writes a new version of the patch.
+- **Reject**: closes the incident; the reason is kept in the audit log.
+- **Re-run failed jobs**: for flaky tests and infrastructure blips.
+
+The PR panel then shows its CI checks and whether it was merged; a merge resolves the incident.
+
+### Sign-in (for a shared server)
+By default the UI is open and actions are recorded as `LOCAL_ACTOR`, which is fine on your own machine.
+To require GitHub sign-in, create an OAuth app (**GitHub → Settings → Developer settings → OAuth Apps**,
+callback URL `http://localhost:8000/auth/callback`) and set `GITHUB_OAUTH_CLIENT_ID`,
+`GITHUB_OAUTH_CLIENT_SECRET`, `SESSION_SECRET` and `ALLOWED_GITHUB_USERS`. Then every page and action
+needs a signed-in, allowed user.
+
+### 8. Measure the agent (evals)
 ```bash
 cd backend
 uv run python -m scripts.run_evals            # 11 real breakages of the sample repos
@@ -106,6 +131,11 @@ copies of the sample repos, so nothing touches GitHub. Expect a few minutes on t
 | `POST /api/analyze-url` | Ingest any run by its GitHub URL |
 | `GET /api/incidents`, `GET /api/incidents/{id}` | Incidents with failures, excerpts, analysis, patches |
 | `POST /api/incidents/{id}/analyze` | (Re-)run the agent |
+| `POST /api/incidents/{id}/review` | Approve (opens the PR, optional edited files), reject, or regenerate with feedback |
+| `POST /api/incidents/{id}/rerun`, `/resolve` | Re-run the failed jobs on GitHub; close the incident by hand |
+| `GET /api/audit` | Who did what, and when |
+| `GET /api/settings` | Current configuration (never secret values) |
+| `GET /auth/me`, `/auth/login`, `POST /auth/logout` | Optional GitHub sign-in |
 | `GET /api/failures/{id}/log` | Full redacted job log |
 | `GET /api/stats` | Dashboard numbers |
 | `WS /ws/events` | Live updates |

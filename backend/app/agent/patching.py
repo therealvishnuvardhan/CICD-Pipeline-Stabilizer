@@ -26,11 +26,21 @@ class PatchResult:
     changed_lines: int
     risk_level: str
     notes: list[str] = field(default_factory=list)
+    files: list[dict[str, str | None]] = field(default_factory=list)  # [{path, original, updated}]
 
 
 def _matches(path: str, patterns: list[str]) -> bool:
     name = path.rsplit("/", 1)[-1]
     return any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(name, p) for p in patterns)
+
+
+def _check_path(path: str) -> str:
+    path = path.strip().lstrip("/")
+    if not path or ".." in path.split("/"):
+        raise PatchError(f"{path or '(empty)'}: paths must stay inside the repository.")
+    if _matches(path, DENY_PATTERNS):
+        raise PatchError(f"{path}: editing secrets, keys or ownership files is not allowed.")
+    return path
 
 
 def apply_edits(
@@ -42,11 +52,7 @@ def apply_edits(
 
     updated: dict[str, str] = {}
     for edit in plan.edits:
-        path = edit.path.strip().lstrip("/")
-        if ".." in path.split("/"):
-            raise PatchError(f"{path}: paths must stay inside the repository.")
-        if _matches(path, DENY_PATTERNS):
-            raise PatchError(f"{path}: editing secrets, keys or ownership files is not allowed.")
+        path = _check_path(edit.path)
         current = updated.get(path, originals.get(path))
         if current is None:
             if edit.search:
@@ -63,11 +69,22 @@ def apply_edits(
         if count > 1:
             raise PatchError(f"{path}: the `search` text appears {count} times. Include more surrounding lines.")
         updated[path] = current.replace(edit.search, edit.replace, 1)
+    return build_patch(originals, updated, plan.risk_level, max_files, max_changed_lines)
 
+
+def build_patch(
+    originals: dict[str, str | None],
+    updated: dict[str, str],
+    risk_level: str = "medium",
+    max_files: int = 5,
+    max_changed_lines: int = 200,
+) -> PatchResult:
+    """Policy checks and unified diff for a set of new file contents. Also used for edits made in the UI."""
     diff_parts: list[str] = []
     changed = 0
-    files: list[str] = []
-    for path, new in updated.items():
+    files: list[dict[str, str | None]] = []
+    for raw_path, new in updated.items():
+        path = _check_path(raw_path)
         old = originals.get(path)
         if old == new:
             continue
@@ -83,7 +100,7 @@ def apply_edits(
         )
         changed += sum(1 for line in hunk if line[:1] in "+-" and not line.startswith(("+++", "---")))
         diff_parts.append("".join(hunk))
-        files.append(path)
+        files.append({"path": path, "original": old, "updated": new})
 
     if not files:
         raise PatchError("The edits do not change anything.")
@@ -92,11 +109,12 @@ def apply_edits(
     if changed > max_changed_lines:
         raise PatchError(f"The patch changes {changed} lines; the limit is {max_changed_lines}. Keep it minimal.")
 
-    risk = plan.risk_level
+    risk = risk_level
     notes = []
-    if any(_matches(f, HIGH_RISK_PATTERNS) for f in files):
+    paths = [str(f["path"]) for f in files]
+    if any(_matches(p, HIGH_RISK_PATTERNS) for p in paths):
         risk = "high"
         notes.append("Touches CI, Docker or deployment files.")
     return PatchResult(
-        diff="".join(diff_parts), files_changed=files, changed_lines=changed, risk_level=risk, notes=notes
+        diff="".join(diff_parts), files_changed=paths, changed_lines=changed, risk_level=risk, notes=notes, files=files
     )

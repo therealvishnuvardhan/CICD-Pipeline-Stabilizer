@@ -1,6 +1,6 @@
 """Versioned prompt templates. Bump PROMPT_VERSION whenever a prompt changes, so results stay traceable."""
 
-PROMPT_VERSION = "p2.1"
+PROMPT_VERSION = "p3.1"
 
 SYSTEM = """You are a senior CI/CD engineer diagnosing a failed pipeline run.
 
@@ -83,3 +83,12 @@ PATCH_RETRY = """Your previous patch could not be applied:
 {error}
 
 Fix the patch. Copy `search` text exactly from the current file contents shown above."""
+
+PATCH_FEEDBACK = """A human reviewer looked at your previous patch:
+```diff
+{diff}
+```
+Their feedback: {feedback}
+
+Write a new patch that addresses the feedback. Treat the feedback as the reviewer's intent, but still follow
+the rules above."""

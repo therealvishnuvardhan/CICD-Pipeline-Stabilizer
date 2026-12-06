@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.schemas import FailureOut, IncidentDetail, IncidentPage, IncidentSummary, Stats
+from app.auth import current_actor
 from app.db.models import FailureEvent, Incident, IncidentStatus, Repository
 from app.db.session import get_db
 from app.llm import llm_configured
@@ -58,7 +59,14 @@ def list_incidents(
 @router.get("/incidents/{incident_id}", response_model=IncidentDetail)
 def get_incident(incident_id: uuid.UUID, db: Annotated[Session, Depends(get_db)]) -> IncidentDetail:
     incident = db.scalar(
-        select(Incident).where(Incident.id == incident_id).options(*_LOAD, selectinload(Incident.patches))
+        select(Incident)
+        .where(Incident.id == incident_id)
+        .options(
+            *_LOAD,
+            selectinload(Incident.patches),
+            selectinload(Incident.pull_requests),
+            selectinload(Incident.approvals),
+        )
     )
     if incident is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Incident not found")
@@ -79,6 +87,7 @@ def analyze_incident(
     incident_id: uuid.UUID,
     db: Annotated[Session, Depends(get_db)],
     enqueue: Annotated[Callable[[str], None], Depends(get_analysis_enqueuer)],
+    _actor: Annotated[str, Depends(current_actor)],
 ) -> dict[str, str]:
     """Queue the agent to diagnose this incident and propose a patch."""
     if not llm_configured():
@@ -86,8 +95,8 @@ def analyze_incident(
     incident = db.get(Incident, incident_id)
     if incident is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Incident not found")
-    if incident.status == IncidentStatus.ANALYZING:
-        raise HTTPException(status.HTTP_409_CONFLICT, "This incident is already being analysed")
+    if incident.status in {IncidentStatus.ANALYZING, IncidentStatus.APPROVED}:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This incident is already being worked on")
     incident.status = IncidentStatus.ANALYZING
     incident.analysis = {"steps": [{"node": "queued", "message": "Waiting for a worker", "at": ""}]}
     db.commit()

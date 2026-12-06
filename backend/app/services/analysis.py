@@ -3,23 +3,27 @@
 import contextlib
 import uuid
 from collections.abc import Iterator
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
-from sqlalchemy import func, select
+from langgraph.types import Command
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent.graph import AgentDeps, AgentState, build_graph
 from app.agent.prompts import PROMPT_VERSION
 from app.agent.tools import RepoTools
 from app.config import get_settings
-from app.db.models import AuditLog, FailureEvent, Incident, IncidentStatus, PatchProposal
+from app.db.models import AuditLog, FailureEvent, Incident, IncidentStatus, PatchProposal, PatchStatus, PullRequest
 from app.events import publish
 from app.llm.runtime import AgentLLM
 from app.log import get_logger
+from app.notify import notify
 from app.providers.base import Provider, RepoRef
+from app.services.pull_requests import branch_name, open_pull_request, pr_body, pr_title
 from app.triage import excerpt_to_text
 
 log = get_logger(__name__)
@@ -56,11 +60,57 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+Saver = BaseCheckpointSaver[Any]
+
+
+@contextlib.contextmanager
+def _saver(saver: Saver | None) -> Iterator[Saver]:
+    if saver is not None:  # tests share one in-memory saver between run and resume
+        yield saver
+    else:
+        with checkpointer() as cp:
+            yield cp
+
+
+class _Progress:
+    """Records agent steps on the incident (for the UI timeline) and publishes them live."""
+
+    def __init__(self, sessions: sessionmaker[Session], incident_id: uuid.UUID, steps: list[dict[str, str]]):
+        self.sessions, self.incident_id, self.steps = sessions, incident_id, steps
+
+    def __call__(self, node: str, message: str) -> None:
+        self.steps.append({"node": node, "message": message[:500], "at": _now()})
+        with self.sessions() as s:
+            inc = s.get(Incident, self.incident_id)
+            if inc is not None:
+                inc.analysis = {**(inc.analysis or {}), "steps": list(self.steps)}
+                s.commit()
+        publish("incident.progress", incident_id=self.incident_id, node=node, message=message[:500])
+
+
+def _pr_opener(provider: Provider, ref: RepoRef) -> Any:
+    def open_pr(state: dict[str, Any], files: list[dict[str, Any]], risk: str) -> dict[str, Any]:
+        c, review = state["classification"], state["review"]
+        opened = open_pull_request(
+            provider,
+            ref,
+            base_branch=state["base_branch"],
+            branch=branch_name(state["incident_id"], int(review["patch_version"])),
+            files=files,
+            title=pr_title(c["summary"], c["category"]),
+            body=pr_body(state, files, str(review.get("actor", "unknown")), risk),
+        )
+        return asdict(opened)
+
+    return open_pr
+
+
 def run_analysis(
     sessions: sessionmaker[Session],
     incident_id: uuid.UUID,
     provider: Provider,
     llm: AgentLLM,
+    saver: Saver | None = None,
 ) -> Incident:
     with sessions() as session:
         incident = session.get(Incident, incident_id)
@@ -83,6 +133,7 @@ def run_analysis(
             "repo": ref.full_name,
             "commit_sha": run.commit_sha,
             "branch": run.branch,
+            "base_branch": run.branch or repo.default_branch,
             "workflow_name": run.workflow_name,
             "workflow_path": run.workflow_path,
             "job_name": failure.job_name,
@@ -90,24 +141,16 @@ def run_analysis(
             "primary_error": failure.primary_error,
             "category_hint": failure.category_hint,
             "log_excerpt": excerpt_to_text(failure.excerpt),
+            "run_id": run.provider_run_id,
+            "run_url": run.url,
             "attempts": 0,
         }
         log_path = failure.log_path
     publish("incident.updated", incident_id=incident_id)
-
-    steps: list[dict[str, str]] = []
-
-    def report(node: str, message: str) -> None:
-        steps.append({"node": node, "message": message[:500], "at": _now()})
-        with sessions() as s:
-            inc = s.get(Incident, incident_id)
-            if inc is not None:
-                inc.analysis = {**(inc.analysis or {}), "steps": list(steps)}
-                s.commit()
-        publish("incident.progress", incident_id=incident_id, node=node, message=message[:500])
+    progress = _Progress(sessions, incident_id, [])
 
     try:
-        report("fetch_context", "Loading the workflow file and the failing commit")
+        progress("fetch_context", "Loading the workflow file and the failing commit")
         if run.workflow_path:
             with contextlib.suppress(Exception):
                 initial["workflow_file"] = _clip(
@@ -123,44 +166,110 @@ def run_analysis(
                     base_ref = green.commit_sha
 
         tools = RepoTools(provider=provider, repo=ref, ref=run.commit_sha, log_path=log_path, base_ref=base_ref)
-        graph = build_graph(AgentDeps(llm=llm, tools=tools, report=report))
-        with checkpointer() as saver:
-            final: AgentState = graph.compile(checkpointer=saver).invoke(
-                initial, {"configurable": {"thread_id": thread_id}, "recursion_limit": 25}
-            )
+        graph = build_graph(AgentDeps(llm=llm, tools=tools, report=progress, open_pr=_pr_opener(provider, ref)))
+        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 40}
+        with _saver(saver) as cp:
+            compiled = graph.compile(checkpointer=cp)
+            final: AgentState = compiled.invoke(initial, config)
+            paused = "human_review" in compiled.get_state(config).next
     except Exception as exc:
-        log.exception("analysis.failed", incident_id=str(incident_id))
-        with sessions() as s:
-            inc = s.get(Incident, incident_id)
-            assert inc is not None
+        return _fail(sessions, incident_id, progress.steps, exc)
+    return _persist(sessions, incident_id, final, paused, progress.steps, llm)
+
+
+def resume_analysis(
+    sessions: sessionmaker[Session],
+    incident_id: uuid.UUID,
+    provider: Provider,
+    llm: AgentLLM,
+    review: dict[str, Any],
+    saver: Saver | None = None,
+) -> Incident:
+    """Continue a paused analysis with the reviewer's decision (approve or regenerate)."""
+    with sessions() as session:
+        incident = session.get(Incident, incident_id)
+        if incident is None or not incident.thread_id:
+            raise AnalysisError("Incident has no analysis to resume")
+        repo = incident.repository
+        ref = RepoRef(repo.provider, repo.owner, repo.name)
+        thread_id = incident.thread_id
+        steps = list((incident.analysis or {}).get("steps", []))
+        log_path = incident.failures[0].log_path if incident.failures else None
+    progress = _Progress(sessions, incident_id, steps)
+    tools = RepoTools(provider=provider, repo=ref, ref="", log_path=log_path)
+    graph = build_graph(AgentDeps(llm=llm, tools=tools, report=progress, open_pr=_pr_opener(provider, ref)))
+    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 40}
+
+    try:
+        with _saver(saver) as cp:
+            compiled = graph.compile(checkpointer=cp)
+            snapshot = compiled.get_state(config)
+            tools.ref = snapshot.values.get("commit_sha", "")
+            if "human_review" in snapshot.next:
+                final: AgentState = compiled.invoke(Command(resume=review), config)
+            elif "create_pr" in snapshot.next:
+                # A previous approval failed while opening the PR (e.g. a conflict): record the new
+                # decision as the review step's output and continue from there.
+                update: dict[str, Any] = {"review": review}
+                if review.get("decision") == "regenerate":
+                    update.update({"feedback": review.get("feedback"), "attempts": 0, "patch_error": None})
+                compiled.update_state(config, update, as_node="human_review")
+                final = compiled.invoke(None, config)
+            else:
+                raise AnalysisError("This analysis is not waiting for review. Re-analyse the incident.")
+            paused = "human_review" in compiled.get_state(config).next
+    except Exception as exc:
+        return _fail(sessions, incident_id, progress.steps, exc, review=review)
+    return _persist(sessions, incident_id, final, paused, progress.steps, llm, review=review)
+
+
+def _fail(
+    sessions: sessionmaker[Session],
+    incident_id: uuid.UUID,
+    steps: list[dict[str, str]],
+    exc: Exception,
+    review: dict[str, Any] | None = None,
+) -> Incident:
+    log.exception("analysis.failed", incident_id=str(incident_id))
+    message = f"{type(exc).__name__}: {exc}"[:800]
+    with sessions() as s:
+        inc = s.get(Incident, incident_id)
+        assert inc is not None
+        if review and review.get("decision") == "approve":
+            # The diagnosis and patch are still valid; only opening the PR failed. Let the reviewer retry.
+            inc.status = IncidentStatus.AWAITING_REVIEW
+            inc.analysis = {**(inc.analysis or {}), "steps": steps, "pr_error": message}
+        else:
             inc.status = IncidentStatus.FAILED
-            inc.analysis = {**(inc.analysis or {}), "steps": steps, "error": f"{type(exc).__name__}: {exc}"[:800]}
-            s.commit()
-            s.refresh(inc)
-        publish("incident.updated", incident_id=incident_id)
-        return inc
-
-    return _save_result(sessions, incident_id, final, steps, llm)
+            inc.analysis = {**(inc.analysis or {}), "steps": steps, "error": message}
+        s.commit()
+        s.refresh(inc)
+    publish("incident.updated", incident_id=incident_id)
+    return inc
 
 
-def _save_result(
+def _persist(
     sessions: sessionmaker[Session],
     incident_id: uuid.UUID,
     final: AgentState,
+    paused: bool,
     steps: list[dict[str, str]],
     llm: AgentLLM,
+    review: dict[str, Any] | None = None,
 ) -> Incident:
     c = final["classification"]
     detail = final.get("diagnosis") or final.get("recommendation") or {}
     patch = final.get("patch")
+    pr = final.get("pr")
     models = sorted(llm.model_names)
+    notification: tuple[str, str] | None = None
     with sessions() as session:
         incident = session.get(Incident, incident_id)
         assert incident is not None
+        previous = incident.analysis or {}
         incident.category = c["category"]
         incident.confidence = c["confidence"]
         incident.root_cause = detail.get("root_cause")
-        incident.status = IncidentStatus.AWAITING_REVIEW
         incident.analysis = {
             "category": c["category"],
             "confidence": c["confidence"],
@@ -175,45 +284,87 @@ def _save_result(
             "patch_attempts": final.get("attempts", 0),
             "patch_error": final.get("patch_error"),
             "steps": steps,
-            "model": ", ".join(models),
-            "tokens_used": llm.tokens_used,
+            "model": ", ".join(models) or previous.get("model"),
+            "tokens_used": int(previous.get("tokens_used") or 0) + llm.tokens_used if review else llm.tokens_used,
             "prompt_version": PROMPT_VERSION,
+            "awaiting_review": paused,
             "finished_at": _now(),
         }
-        if patch:
-            version = (
-                session.scalar(select(func.max(PatchProposal.version)).where(PatchProposal.incident_id == incident_id))
-                or 0
-            ) + 1
+        latest = session.scalars(
+            select(PatchProposal).where(PatchProposal.incident_id == incident_id).order_by(PatchProposal.version.desc())
+        ).first()
+
+        if pr and review:
+            approved = session.get(PatchProposal, uuid.UUID(str(review["patch_id"])))
+            if approved is not None:
+                approved.status = PatchStatus.APPROVED
             session.add(
-                PatchProposal(
+                PullRequest(
                     incident_id=incident_id,
-                    version=version,
-                    diff=patch["diff"],
-                    rationale={
-                        "explanation": patch["explanation"],
-                        "test_plan": patch["test_plan"],
-                        "notes": patch["notes"],
-                        "fix_strategy": detail.get("fix_strategy"),
-                    },
-                    risk_level=patch["risk_level"],
-                    files_changed=patch["files_changed"],
-                    validation_status="applies",  # sandbox verification arrives in Phase 4
-                    model=", ".join(models),
-                    prompt_version=PROMPT_VERSION,
-                    tokens_used=llm.tokens_used,
+                    patch_id=uuid.UUID(str(review["patch_id"])),
+                    provider_pr_number=pr["number"],
+                    url=pr["url"],
+                    branch=pr["branch"],
+                    base_branch=pr["base_branch"],
+                    head_sha=pr["head_sha"],
+                    ci_status="pending",
+                    checks={},
+                    state="open",
                 )
             )
-        session.add(
-            AuditLog(
-                actor="agent",
-                action="incident.analyzed",
-                target=str(incident_id),
-                details={"category": c["category"], "patch": bool(patch), "tokens": llm.tokens_used},
+            incident.status = IncidentStatus.PR_OPEN
+            session.add(
+                AuditLog(
+                    actor=str(review.get("actor")),
+                    action="pr.opened",
+                    target=str(incident_id),
+                    details={"url": pr["url"], "files": [f["path"] for f in pr["files"]]},
+                )
             )
-        )
+            notification = (f"Pull request opened for {incident.repository.full_name}: {pr['url']}", "")
+        else:
+            incident.status = IncidentStatus.AWAITING_REVIEW
+            if patch:  # every run or regeneration is a new version, tied to the thread that can open its PR
+                if latest is not None and latest.status == PatchStatus.PROPOSED:
+                    latest.status = PatchStatus.SUPERSEDED
+                session.add(
+                    PatchProposal(
+                        incident_id=incident_id,
+                        version=(latest.version if latest else 0) + 1,
+                        diff=patch["diff"],
+                        rationale={
+                            "explanation": patch["explanation"],
+                            "test_plan": patch["test_plan"],
+                            "notes": patch["notes"],
+                            "fix_strategy": detail.get("fix_strategy"),
+                            "feedback": final.get("feedback"),
+                        },
+                        risk_level=patch["risk_level"],
+                        files_changed=patch["files_changed"],
+                        files=patch["files"],
+                        status=PatchStatus.PROPOSED,
+                        validation_status="applies",  # sandbox verification arrives in Phase 4
+                        model=", ".join(models),
+                        prompt_version=PROMPT_VERSION,
+                        tokens_used=llm.tokens_used,
+                    )
+                )
+                notification = (
+                    f"Patch ready for review ({c['category']}) in {incident.repository.full_name}: {incident.summary}",
+                    f"/incidents/{incident_id}",
+                )
+            session.add(
+                AuditLog(
+                    actor="agent",
+                    action="incident.analyzed",
+                    target=str(incident_id),
+                    details={"category": c["category"], "patch": bool(patch), "tokens": llm.tokens_used},
+                )
+            )
         session.commit()
         session.refresh(incident)
     publish("incident.updated", incident_id=incident_id)
-    log.info("analysis.done", incident_id=str(incident_id), category=c["category"], patch=bool(patch))
+    if notification:
+        notify(*notification)
+    log.info("analysis.saved", incident_id=str(incident_id), category=c["category"], paused=paused, pr=bool(pr))
     return incident

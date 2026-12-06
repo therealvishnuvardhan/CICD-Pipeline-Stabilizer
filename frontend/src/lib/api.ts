@@ -54,12 +54,66 @@ export type Patch = {
   rationale: Record<string, unknown>;
   risk_level: string | null;
   files_changed: string[];
+  files: PatchFile[];
+  status: "proposed" | "approved" | "rejected" | "superseded";
   validation_status: string;
   validation_output: string | null;
   model: string | null;
   prompt_version: string | null;
   tokens_used: number | null;
   created_at: string;
+};
+
+export type PatchFile = { path: string; original: string | null; updated: string };
+
+export type PullRequest = {
+  id: string;
+  patch_id: string;
+  provider_pr_number: number;
+  url: string;
+  branch: string;
+  base_branch: string | null;
+  head_sha: string | null;
+  ci_status: "pending" | "success" | "failure" | null;
+  checks: Record<string, string>;
+  state: "open" | "closed" | "merged";
+  merged: boolean;
+  created_at: string;
+  closed_at: string | null;
+};
+
+export type ApprovalRecord = {
+  id: string;
+  patch_id: string | null;
+  actor: string;
+  decision: "approve" | "reject" | "regenerate";
+  feedback: string | null;
+  edited_diff: string | null;
+  created_at: string;
+};
+
+export type ReviewDecision = {
+  decision: "approve" | "reject" | "regenerate";
+  patch_id?: string;
+  feedback?: string;
+  files?: Record<string, string>;
+};
+
+export type Me = { auth_enabled: boolean; user: string | null };
+
+export type SettingsView = {
+  llm: {
+    provider: string;
+    configured: boolean;
+    model_fast: string;
+    model_smart: string;
+    requests_per_minute: number;
+    auto_analyze: boolean;
+  };
+  github: { mode: "app" | "token" | null; webhook_secret_set: boolean; poll_interval_seconds: number; pr_label: string };
+  patch_policy: { max_files: number; max_changed_lines: number; max_attempts: number; max_tool_calls: number };
+  sign_in: { enabled: boolean; allowed_users: number };
+  notifications: { configured: boolean };
 };
 
 export type IncidentSummary = {
@@ -84,6 +138,10 @@ export type Analysis = {
   suggested_action?: string;
   steps?: { node: string; message: string; at: string }[];
   error?: string;
+  pr_error?: string;
+  awaiting_review?: boolean;
+  needs_code_change?: boolean;
+  rejection_reason?: string;
   model?: string;
   tokens_used?: number;
 };
@@ -93,6 +151,8 @@ export type IncidentDetail = IncidentSummary & {
   analysis: Analysis | null;
   failures: FailureDetail[];
   patches: Patch[];
+  pull_requests: PullRequest[];
+  approvals: ApprovalRecord[];
 };
 
 export type Stats = {
@@ -115,6 +175,7 @@ export class ApiError extends Error {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_URL}${path}`, {
     cache: "no-store",
+    credentials: "include", // the sign-in session cookie, when GitHub sign-in is on
     ...init,
     headers: { "Content-Type": "application/json", ...init?.headers },
   });
@@ -148,5 +209,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ url }),
     }),
+  review: (id: string, body: ReviewDecision) =>
+    request<{ status: string }>(`/api/incidents/${id}/review`, { method: "POST", body: JSON.stringify(body) }),
+  rerun: (id: string) => request<{ status: string }>(`/api/incidents/${id}/rerun`, { method: "POST" }),
+  resolve: (id: string) => request<{ status: string }>(`/api/incidents/${id}/resolve`, { method: "POST" }),
+  me: () => request<Me>("/auth/me"),
+  settings: () => request<SettingsView>("/api/settings"),
+  loginUrl: `${API_URL}/auth/login`,
+  logoutUrl: `${API_URL}/auth/logout`,
   logUrl: (failureId: string) => `${API_URL}/api/failures/${failureId}/log`,
 };

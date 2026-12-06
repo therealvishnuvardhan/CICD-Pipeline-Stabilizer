@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db.models import Incident, PipelineRun, Repository, WebhookDelivery
+from app.db.models import Incident, PipelineRun, PullRequest, Repository, WebhookDelivery
 from app.db.session import get_sessionmaker
 from app.llm import llm_configured
 from app.log import get_logger
@@ -15,6 +15,8 @@ from app.providers import get_provider
 from app.providers.base import RepoRef
 from app.providers.github.client import GitHubError
 from app.services.ingest import FAILED_CONCLUSIONS, ingest_run, upsert_repository
+from app.services.pr_status import open_pull_requests, refresh_pull_request
+from app.services.pull_requests import is_fix_branch
 from workers.celery_app import celery_app
 
 log = get_logger(__name__)
@@ -35,6 +37,17 @@ def summarize_workflow_failure(payload: dict[str, Any]) -> dict[str, Any] | None
         "conclusion": run.get("conclusion"),
         "url": run.get("html_url"),
     }
+
+
+def _fix_branch_of(event: str, payload: dict[str, Any]) -> str | None:
+    branch = None
+    if event == "workflow_run":
+        branch = (payload.get("workflow_run") or {}).get("head_branch")
+    elif event == "check_suite":
+        branch = (payload.get("check_suite") or {}).get("head_branch")
+    elif event == "pull_request":
+        branch = ((payload.get("pull_request") or {}).get("head") or {}).get("ref")
+    return branch if is_fix_branch(branch) else None
 
 
 def _register_installation_repos(payload: dict[str, Any]) -> int:
@@ -61,7 +74,12 @@ def process_webhook_delivery(self: Any, delivery_pk: str) -> dict[str, Any] | No
             return None
 
         failure = None
-        if delivery.event == "workflow_run":
+        fix_branch = _fix_branch_of(delivery.event, delivery.payload)
+        if fix_branch:
+            # CI or review activity on one of our own fix branches: update the PR, never open a new incident
+            refresh_fix_branch.delay(fix_branch)
+            log.info("fix_branch.activity", gh_event=delivery.event, branch=fix_branch)
+        elif delivery.event == "workflow_run":
             failure = summarize_workflow_failure(delivery.payload)
             if failure:
                 log.info("pipeline.failure_detected", **failure)
@@ -175,6 +193,55 @@ def analyze_incident(self: Any, incident_id: str) -> dict[str, Any]:
         return {"status": result.status, "category": result.category}
     finally:
         client.close()
+
+
+@celery_app.task(name="incidents.resume", bind=True, max_retries=0)
+def resume_incident(self: Any, incident_id: str, review: dict[str, Any]) -> dict[str, Any]:
+    """Continue a paused analysis with the reviewer's decision (approve -> PR, regenerate -> new patch)."""
+    from app.llm.runtime import LangChainRuntime
+    from app.services.analysis import resume_analysis
+
+    sessions = get_sessionmaker()
+    with sessions() as session:
+        incident = session.get(Incident, uuid.UUID(incident_id))
+        if incident is None:
+            return {"status": "missing"}
+        repo = incident.repository
+        provider_name, installation_id = repo.provider, repo.installation_id
+    client = get_provider(provider_name, installation_id)
+    try:
+        result = resume_analysis(sessions, uuid.UUID(incident_id), client, LangChainRuntime(), review)
+        return {"status": result.status}
+    finally:
+        client.close()
+
+
+def _refresh(prs: list[PullRequest], session: Any) -> int:
+    changed = 0
+    for pr in prs:
+        repo = session.get(Incident, pr.incident_id).repository
+        client = get_provider(repo.provider, repo.installation_id)
+        try:
+            changed += refresh_pull_request(session, client, pr)
+        except Exception as exc:
+            session.rollback()
+            log.warning("pr.refresh_failed", number=pr.provider_pr_number, error=str(exc))
+        finally:
+            client.close()
+    return changed
+
+
+@celery_app.task(name="prs.refresh_branch")
+def refresh_fix_branch(branch: str) -> int:
+    with get_sessionmaker()() as session:
+        return _refresh(open_pull_requests(session, branch), session)
+
+
+@celery_app.task(name="prs.refresh")
+def refresh_open_pull_requests() -> int:
+    """Fallback for missed webhooks: sync CI status and merge state of every open fix PR."""
+    with get_sessionmaker()() as session:
+        return _refresh(open_pull_requests(session), session)
 
 
 @celery_app.task(name="system.ping")

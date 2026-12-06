@@ -74,12 +74,49 @@ class PatchOut(ORM):
     rationale: dict[str, Any]
     risk_level: str | None
     files_changed: list[str]
+    files: list[dict[str, Any]] = []
+    status: str
     validation_status: str
     validation_output: str | None
     model: str | None
     prompt_version: str | None
     tokens_used: int | None
     created_at: datetime
+
+
+class PullRequestOut(ORM):
+    id: uuid.UUID
+    patch_id: uuid.UUID
+    provider_pr_number: int
+    url: str
+    branch: str
+    base_branch: str | None
+    head_sha: str | None
+    ci_status: str | None
+    checks: dict[str, Any]
+    state: str
+    merged: bool
+    created_at: datetime
+    closed_at: datetime | None
+
+
+class ApprovalOut(ORM):
+    id: uuid.UUID
+    patch_id: uuid.UUID | None
+    actor: str
+    decision: str
+    feedback: str | None
+    edited_diff: str | None
+    created_at: datetime
+
+
+class AuditOut(ORM):
+    id: uuid.UUID
+    created_at: datetime
+    actor: str
+    action: str
+    target: str | None
+    details: dict[str, Any]
 
 
 class IncidentSummary(ORM):
@@ -100,6 +137,8 @@ class IncidentDetail(IncidentSummary):
     analysis: dict[str, Any] | None = None
     failures: list[FailureDetailOut]
     patches: list[PatchOut] = []
+    pull_requests: list[PullRequestOut] = []
+    approvals: list[ApprovalOut] = []
 
 
 class IncidentPage(BaseModel):

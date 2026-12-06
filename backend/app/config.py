@@ -53,6 +53,21 @@ class Settings(BaseSettings):
     patch_max_files: int = 5
     patch_max_changed_lines: int = 200
 
+    # Pull requests
+    pr_label: str = "ci-stabilizer"
+
+    # UI sign-in (optional). With no OAuth app configured the UI is open and actions are recorded as
+    # `local_actor`; fine on your own machine, not on a shared server.
+    frontend_url: str = "http://localhost:3000"
+    github_oauth_client_id: str | None = None
+    github_oauth_client_secret: SecretStr | None = None
+    allowed_github_users: list[str] = Field(default_factory=list)  # required when OAuth is on
+    session_secret: SecretStr | None = None
+    local_actor: str = "local-user"
+
+    # Notifications (optional): a Slack or Discord incoming-webhook URL
+    notify_webhook_url: SecretStr | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:

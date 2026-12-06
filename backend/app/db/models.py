@@ -30,6 +30,13 @@ class IncidentStatus(enum.StrEnum):
     FAILED = "failed"
 
 
+class PatchStatus(enum.StrEnum):
+    PROPOSED = "proposed"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    SUPERSEDED = "superseded"  # a newer version replaced it
+
+
 class FailureCategory(enum.StrEnum):
     CODE_BUG = "code_bug"
     FLAKY_TEST = "flaky_test"
@@ -142,6 +149,8 @@ class Incident(UUIDPk, Timestamps, Base):
     patches: Mapped[list["PatchProposal"]] = relationship(
         back_populates="incident", order_by="PatchProposal.version.desc()"
     )
+    pull_requests: Mapped[list["PullRequest"]] = relationship(order_by="PullRequest.created_at.desc()")
+    approvals: Mapped[list["Approval"]] = relationship(order_by="Approval.created_at.desc()")
 
 
 class PatchProposal(UUIDPk, Timestamps, Base):
@@ -153,6 +162,9 @@ class PatchProposal(UUIDPk, Timestamps, Base):
     rationale: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     risk_level: Mapped[str | None] = mapped_column(String(16))
     files_changed: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    # [{path, original, updated}]: full contents, so the UI can show an editable diff and the PR can commit them
+    files: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    status: Mapped[str] = mapped_column(String(16), default=PatchStatus.PROPOSED)
     validation_status: Mapped[str] = mapped_column(String(16), default="pending")
     validation_output: Mapped[str | None] = mapped_column(Text)
     model: Mapped[str | None] = mapped_column(String(128))
@@ -165,7 +177,8 @@ class PatchProposal(UUIDPk, Timestamps, Base):
 class Approval(UUIDPk, Timestamps, Base):
     __tablename__ = "approvals"
 
-    patch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patch_proposals.id", ondelete="CASCADE"))
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"))
+    patch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("patch_proposals.id", ondelete="CASCADE"))
     actor: Mapped[str] = mapped_column(String(255))
     decision: Mapped[str] = mapped_column(String(16))  # approve / reject / regenerate
     feedback: Mapped[str | None] = mapped_column(Text)
@@ -179,8 +192,12 @@ class PullRequest(UUIDPk, Timestamps, Base):
     patch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patch_proposals.id", ondelete="CASCADE"))
     provider_pr_number: Mapped[int] = mapped_column(Integer)
     url: Mapped[str] = mapped_column(Text)
-    branch: Mapped[str] = mapped_column(String(255))
-    ci_status: Mapped[str | None] = mapped_column(String(32))
+    branch: Mapped[str] = mapped_column(String(255), index=True)
+    base_branch: Mapped[str | None] = mapped_column(String(255))
+    head_sha: Mapped[str | None] = mapped_column(String(64))
+    ci_status: Mapped[str | None] = mapped_column(String(32))  # pending / success / failure
+    checks: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)  # workflow name -> conclusion
+    state: Mapped[str] = mapped_column(String(16), default="open")  # open / closed / merged
     merged: Mapped[bool] = mapped_column(Boolean, default=False)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

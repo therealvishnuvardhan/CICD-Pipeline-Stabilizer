@@ -3,18 +3,14 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { CategoryBadge, StatusBadge } from "@/components/badges";
-import { DiffView } from "@/components/diff-view";
 import { LogExcerpt } from "@/components/log-excerpt";
-import { api, type IncidentDetail as Detail } from "@/lib/api";
+import { PullRequestPanel, ReviewHistory } from "@/components/pull-request-panel";
+import { ReviewPanel } from "@/components/review-panel";
+import { api, ApiError, type IncidentDetail as Detail } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
 import { useLiveEvents } from "@/lib/use-live-events";
 
-const VALIDATION_STYLES: Record<string, string> = {
-  applies: "text-emerald-600",
-  verified: "text-emerald-600",
-  failed: "text-rose-600",
-  pending: "text-slate-500",
-};
+const CLOSED = new Set(["resolved", "rejected"]);
 
 export function IncidentDetail({ id }: { id: string }) {
   const [incident, setIncident] = useState<Detail | null>(null);
@@ -22,6 +18,7 @@ export function IncidentDetail({ id }: { id: string }) {
   const [now, setNow] = useState(0); // set after data loads: Date.now() is not allowed during prerender
   const [selected, setSelected] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(() => {
     api
@@ -39,17 +36,21 @@ export function IncidentDetail({ id }: { id: string }) {
     if (e.incident_id === id) load();
   });
 
-  const analyze = async () => {
+  const act = async (action: () => Promise<{ status: string }>, done?: string) => {
     setBusy(true);
+    setNotice(null);
     try {
-      await api.analyze(id);
+      await action();
+      if (done) setNotice(done);
       load();
     } catch (e) {
-      setError((e as Error).message);
+      const err = e as Error;
+      setNotice(err instanceof ApiError && err.status === 401 ? "Sign in with GitHub to do this." : err.message);
     } finally {
       setBusy(false);
     }
   };
+  const analyze = () => act(() => api.analyze(id));
 
   if (error && !incident) return <p className="text-sm text-rose-600">Could not load incident: {error}</p>;
   if (!incident) return <p className="text-sm text-slate-500">Loading…</p>;
@@ -57,8 +58,9 @@ export function IncidentDetail({ id }: { id: string }) {
   const failure = incident.failures[selected] ?? incident.failures[0];
   const run = failure?.run;
   const analysis = incident.analysis;
-  const patch = incident.patches[0];
   const analyzing = incident.status === "analyzing";
+  const working = analyzing || incident.status === "approved";
+  const closed = CLOSED.has(incident.status);
 
   return (
     <div className="flex max-w-5xl flex-col gap-6">
@@ -91,24 +93,50 @@ export function IncidentDetail({ id }: { id: string }) {
         )}
       </div>
 
-      {/* Phase 2: the agent's diagnosis */}
       <section className="rounded-xl border border-slate-200 p-5 dark:border-slate-800">
         <div className="flex items-center gap-3">
           <h2 className="text-sm font-semibold">Diagnosis</h2>
-          <button
-            onClick={analyze}
-            disabled={busy || analyzing}
-            className="ml-auto rounded-md bg-slate-900 px-3 py-1.5 text-xs text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
-          >
-            {analyzing ? "Analysing…" : analysis ? "Re-analyse" : "Analyse with AI"}
-          </button>
+          <div className="ml-auto flex gap-2">
+            {!closed && run && (
+              <button
+                onClick={() => act(() => api.rerun(id), "Re-run requested on GitHub.")}
+                disabled={busy}
+                title="Re-run the failed jobs of this run, e.g. for a flaky test or an infrastructure blip"
+                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-900"
+              >
+                Re-run failed jobs
+              </button>
+            )}
+            {!closed && !working && (
+              <button
+                onClick={() => act(() => api.resolve(id))}
+                disabled={busy}
+                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-900"
+              >
+                Mark resolved
+              </button>
+            )}
+            <button
+              onClick={analyze}
+              disabled={busy || working}
+              className="rounded-md bg-slate-900 px-3 py-1.5 text-xs text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+            >
+              {analyzing ? "Analysing…" : incident.status === "approved" ? "Opening PR…" : analysis ? "Re-analyse" : "Analyse with AI"}
+            </button>
+          </div>
         </div>
         {!analysis && !analyzing && (
           <p className="mt-3 text-sm text-slate-500">
             Not analysed yet. The category above is a suggestion from log patterns.
           </p>
         )}
+        {notice && <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">{notice}</p>}
         {analysis?.error && <p className="mt-3 text-sm text-rose-600">Analysis failed: {analysis.error}</p>}
+        {incident.status === "rejected" && (
+          <p className="mt-3 text-sm text-slate-500">
+            Rejected{analysis?.rejection_reason ? `: ${analysis.rejection_reason}` : "."} Re-analyse to try again.
+          </p>
+        )}
         {analysis?.root_cause && (
           <div className="mt-3 flex flex-col gap-3 text-sm">
             <p>{analysis.root_cause}</p>
@@ -143,30 +171,9 @@ export function IncidentDetail({ id }: { id: string }) {
         )}
       </section>
 
-      {patch && (
-        <section className="flex flex-col gap-3 rounded-xl border border-slate-200 p-5 dark:border-slate-800">
-          <div className="flex flex-wrap items-center gap-3">
-            <h2 className="text-sm font-semibold">Proposed patch</h2>
-            <span className="text-xs text-slate-500">v{patch.version}</span>
-            {patch.risk_level && <span className="text-xs text-slate-500">risk: {patch.risk_level}</span>}
-            <span className={`text-xs ${VALIDATION_STYLES[patch.validation_status] ?? "text-slate-500"}`}>
-              {patch.validation_status === "applies"
-                ? "✓ applies cleanly"
-                : patch.validation_status === "failed"
-                  ? "✗ does not apply"
-                  : patch.validation_status}
-            </span>
-            <span className="ml-auto text-xs text-slate-500">Approve &amp; create PR arrives in Phase 3</span>
-          </div>
-          {typeof patch.rationale.explanation === "string" && (
-            <p className="text-sm">{patch.rationale.explanation}</p>
-          )}
-          <DiffView diff={patch.diff} />
-          {patch.validation_output && patch.validation_status === "failed" && (
-            <pre className="whitespace-pre-wrap text-xs text-rose-600">{patch.validation_output}</pre>
-          )}
-        </section>
-      )}
+      <PullRequestPanel pulls={incident.pull_requests} now={now} />
+      <ReviewPanel key={incident.patches[0]?.id ?? "none"} incident={incident} onChanged={load} />
+      <ReviewHistory approvals={incident.approvals} now={now} />
 
       <section className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">

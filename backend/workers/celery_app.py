@@ -23,6 +23,7 @@ celery_app.conf.update(
 if settings.poll_interval_seconds > 0:
     celery_app.conf.beat_schedule = {
         "poll-failed-runs": {"task": "runs.poll", "schedule": float(settings.poll_interval_seconds)},
+        "refresh-pull-requests": {"task": "prs.refresh", "schedule": float(settings.poll_interval_seconds)},
     }
 
 

@@ -1,9 +1,15 @@
 """The diagnosis-and-patch agent as a LangGraph state graph.
 
-    START -> classify -> (infra / flaky / no code change) -> recommend ------------------> END
-                      -> investigate (tool loop) -> generate_patch <-> check_patch (retry) -> END
+    START -> classify -> (infra / flaky / no code change) -> recommend -----------------------------> END
+                      -> investigate (tool loop) -> generate_patch <-> check_patch (retries)
+                                                         ^                  |
+                                         regenerate      |                  v
+                                         (feedback)  human_review  (interrupt: waits for the UI)
+                                                         |  approve -> create_pr -> END
+                                                         |  reject  -> END
 
-Phase 3 adds a human_review interrupt and create_pr after check_patch.
+The graph pauses at human_review with its state checkpointed in Postgres; an API call resumes it
+with the reviewer's decision, possibly days later and in another worker process.
 """
 
 from collections.abc import Callable
@@ -12,15 +18,18 @@ from typing import Any, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 
 from app.agent import prompts
-from app.agent.patching import PatchError, apply_edits
+from app.agent.patching import PatchError, apply_edits, build_patch
 from app.agent.schemas import Classification, Diagnosis, PatchPlan, Recommendation
 from app.agent.tools import RepoTools
 from app.config import get_settings
 from app.llm.runtime import AgentLLM
 
 Reporter = Callable[[str, str], None]  # (node, message) -> None
+# (state, files [{path, original, updated}], risk) -> {number, url, branch, base_branch, head_sha}
+PROpener = Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]]
 
 
 class AgentState(TypedDict, total=False):
@@ -38,6 +47,9 @@ class AgentState(TypedDict, total=False):
     log_excerpt: str
     workflow_file: str | None
     commit_diff: str | None
+    run_id: int
+    run_url: str | None
+    base_branch: str  # the PR targets this branch (where the failure happened)
     # output
     classification: dict[str, Any]
     recommendation: dict[str, Any]
@@ -47,6 +59,10 @@ class AgentState(TypedDict, total=False):
     patch_error: str | None
     attempts: int
     tool_calls: list[str]
+    # human review (Phase 3)
+    review: dict[str, Any]  # {decision, feedback, files, actor}
+    feedback: str | None
+    pr: dict[str, Any] | None
 
 
 @dataclass
@@ -54,6 +70,7 @@ class AgentDeps:
     llm: AgentLLM
     tools: RepoTools
     report: Reporter
+    open_pr: PROpener | None = None
 
 
 def _messages(prompt: str) -> list[BaseMessage]:
@@ -150,6 +167,9 @@ def build_graph(deps: AgentDeps) -> Any:
                 context=prompts.failure_context(dict(state)),
             )
         )
+        if state.get("feedback"):
+            previous = (state.get("patch") or {}).get("diff") or "(no patch could be applied)"
+            messages.append(HumanMessage(prompts.PATCH_FEEDBACK.format(diff=previous, feedback=state["feedback"])))
         if state.get("patch_error") and state.get("plan"):
             messages.append(AIMessage(content=PatchPlan.model_validate(state["plan"]).model_dump_json()))
             messages.append(HumanMessage(prompts.PATCH_RETRY.format(error=state["patch_error"])))
@@ -176,14 +196,52 @@ def build_graph(deps: AgentDeps) -> Any:
                 "notes": result.notes,
                 "explanation": plan.explanation,
                 "test_plan": plan.test_plan,
+                "files": result.files,
             },
             "patch_error": None,
         }
 
-    def after_check(state: AgentState) -> Literal["generate_patch", "__end__"]:
+    def after_check(state: AgentState) -> Literal["generate_patch", "human_review"]:
         if state.get("patch_error") and state.get("attempts", 0) < settings.agent_max_patch_attempts:
             return "generate_patch"
+        return "human_review"
+
+    def human_review(state: AgentState) -> AgentState:
+        # Pauses the graph. The value passed to Command(resume=...) is returned here when resumed.
+        review: dict[str, Any] = interrupt(
+            {"incident_id": state.get("incident_id"), "has_patch": bool(state.get("patch"))}
+        )
+        update: AgentState = {"review": review}
+        if review.get("decision") == "regenerate":
+            report("human_review", f"Reviewer asked for changes: {review.get('feedback') or '(no comment)'}")
+            update.update({"feedback": review.get("feedback"), "attempts": 0, "patch_error": None})
+        else:
+            report("human_review", f"Reviewer decision: {review.get('decision')} by {review.get('actor')}")
+        return update
+
+    def after_review(state: AgentState) -> Literal["create_pr", "generate_patch", "__end__"]:
+        decision = state.get("review", {}).get("decision")
+        if decision == "approve" and state.get("patch"):
+            return "create_pr"
+        if decision == "regenerate":
+            return "generate_patch"
         return "__end__"
+
+    def create_pr(state: AgentState) -> AgentState:
+        if deps.open_pr is None:
+            raise RuntimeError("No pull request opener configured")
+        patch = state["patch"] or {}
+        files = patch["files"]
+        risk = patch["risk_level"]
+        edited = state["review"].get("files")
+        if edited:  # the reviewer changed the patch in the UI: re-check policy on the edited contents
+            originals = {f["path"]: f["original"] for f in files}
+            result = build_patch(originals, edited, risk, settings.patch_max_files, settings.patch_max_changed_lines)
+            files, risk = result.files, result.risk_level
+        report("create_pr", f"Creating a branch and pull request ({len(files)} file(s))")
+        pr = deps.open_pr(dict(state), files, risk)
+        report("create_pr", f"Opened pull request #{pr['number']}")
+        return {"pr": {**pr, "files": files, "risk_level": risk}}
 
     g = StateGraph(AgentState)
     g.add_node("classify", classify)
@@ -191,10 +249,14 @@ def build_graph(deps: AgentDeps) -> Any:
     g.add_node("investigate", investigate)
     g.add_node("generate_patch", generate_patch)
     g.add_node("check_patch", check_patch)
+    g.add_node("human_review", human_review)
+    g.add_node("create_pr", create_pr)
     g.add_edge(START, "classify")
     g.add_conditional_edges("classify", route, ["recommend", "investigate"])
     g.add_edge("recommend", END)
     g.add_edge("investigate", "generate_patch")
     g.add_edge("generate_patch", "check_patch")
-    g.add_conditional_edges("check_patch", after_check, ["generate_patch", END])
+    g.add_conditional_edges("check_patch", after_check, ["generate_patch", "human_review"])
+    g.add_conditional_edges("human_review", after_review, ["create_pr", "generate_patch", END])
+    g.add_edge("create_pr", END)
     return g

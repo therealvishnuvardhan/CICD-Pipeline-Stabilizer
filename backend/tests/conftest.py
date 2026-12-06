@@ -41,7 +41,7 @@ def events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
     import app.events
 
     monkeypatch.setattr(app.events, "publish", fake_publish)
-    for module in ("app.services.ingest", "app.services.analysis"):
+    for module in ("app.services.ingest", "app.services.analysis", "app.services.pr_status", "app.api.reviews"):
         try:
             mod = __import__(module, fromlist=["publish"])
         except ImportError:

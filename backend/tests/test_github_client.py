@@ -73,3 +73,43 @@ def test_parse_urls() -> None:
     assert parse_repo("https://github.com/octo/app.git") == REPO
     with pytest.raises(ValueError):
         parse_run_url("https://gitlab.com/x")
+
+
+def test_commit_branch_and_pull_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    def write_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.path, body))
+        path, method = request.url.path, request.method
+        if path == "/repos/octo/app/git/commits/base1":
+            return httpx.Response(200, json={"tree": {"sha": "tree0"}})
+        if method == "POST" and path == "/repos/octo/app/git/trees":
+            return httpx.Response(201, json={"sha": "tree1"})
+        if method == "POST" and path == "/repos/octo/app/git/commits":
+            return httpx.Response(201, json={"sha": "commit1"})
+        if method == "POST" and path == "/repos/octo/app/git/refs":
+            return httpx.Response(422, json={"message": "Reference already exists"})
+        if method == "PATCH" and path == "/repos/octo/app/git/refs/heads/stabilizer/fix-1":
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    with GitHubClient(transport=httpx.MockTransport(write_handler)) as client:
+        sha = client.commit_files(REPO, "base1", {"a.py": "x = 1\n"}, "fix: a")
+        client.set_branch(REPO, "stabilizer/fix-1", sha)
+
+    assert sha == "commit1"
+    tree_body = calls[1][2]
+    assert tree_body == {
+        "base_tree": "tree0",
+        "tree": [{"path": "a.py", "mode": "100644", "type": "blob", "content": "x = 1\n"}],
+    }
+    assert calls[2][2] == {"message": "fix: a", "tree": "tree1", "parents": ["base1"]}
+    # the branch existed already (422), so it is moved instead
+    assert calls[-1] == ("PATCH", "/repos/octo/app/git/refs/heads/stabilizer/fix-1", {"sha": "commit1", "force": True})

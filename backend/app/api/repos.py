@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.schemas import AnalyzeUrlRequest, RepositoryCreate, RepositoryOut, RepositoryUpdate
+from app.auth import current_actor
 from app.db.models import Incident, Repository
 from app.db.session import get_db
 from app.providers import get_provider
@@ -44,7 +45,9 @@ def list_repos(db: Annotated[Session, Depends(get_db)]) -> list[RepositoryOut]:
     return [_out(db, r) for r in repos]
 
 
-@router.post("/repos", response_model=RepositoryOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/repos", response_model=RepositoryOut, status_code=status.HTTP_201_CREATED, dependencies=[Depends(current_actor)]
+)
 def connect_repo(body: RepositoryCreate, db: Annotated[Session, Depends(get_db)]) -> RepositoryOut:
     try:
         ref = parse_repo(body.repo)
@@ -64,7 +67,7 @@ def connect_repo(body: RepositoryCreate, db: Annotated[Session, Depends(get_db)]
     return _out(db, repo)
 
 
-@router.patch("/repos/{repo_id}", response_model=RepositoryOut)
+@router.patch("/repos/{repo_id}", response_model=RepositoryOut, dependencies=[Depends(current_actor)])
 def update_repo(repo_id: uuid.UUID, body: RepositoryUpdate, db: Annotated[Session, Depends(get_db)]) -> RepositoryOut:
     repo = db.get(Repository, repo_id)
     if repo is None:
@@ -75,7 +78,7 @@ def update_repo(repo_id: uuid.UUID, body: RepositoryUpdate, db: Annotated[Sessio
     return _out(db, repo)
 
 
-@router.post("/analyze-url", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/analyze-url", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(current_actor)])
 def analyze_url(
     body: AnalyzeUrlRequest,
     db: Annotated[Session, Depends(get_db)],

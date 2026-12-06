@@ -1,11 +1,10 @@
-import { Placeholder } from "@/components/placeholder";
+import { SettingsView } from "@/components/settings-view";
 
 export default function SettingsPage() {
   return (
-    <Placeholder
-      title="Settings"
-      description="LLM provider and models, GitHub connection, rate limits."
-      phase="Phase 2"
-    />
+    <div className="flex flex-col gap-6">
+      <h1 className="text-xl font-semibold">Settings</h1>
+      <SettingsView />
+    </div>
   );
 }
