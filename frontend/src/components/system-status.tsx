@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { API_URL, getReady, type ReadyResponse } from "@/lib/api";
+import { API_URL, api, type ReadyResponse } from "@/lib/api";
 
 type State = { kind: "loading" } | { kind: "ok"; data: ReadyResponse } | { kind: "unreachable" };
 
@@ -13,7 +13,7 @@ export function SystemStatus() {
   useEffect(() => {
     const controller = new AbortController();
     const load = () =>
-      getReady(controller.signal)
+      api.ready(controller.signal)
         .then((data) => setState({ kind: "ok", data }))
         .catch((err: unknown) => {
           if (!(err instanceof DOMException && err.name === "AbortError")) setState({ kind: "unreachable" });

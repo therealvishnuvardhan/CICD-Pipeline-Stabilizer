@@ -1,0 +1,94 @@
+"""Repositories: connect, list, enable/disable, and analyse a run by URL."""
+
+import uuid
+from collections.abc import Callable
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.schemas import AnalyzeUrlRequest, RepositoryCreate, RepositoryOut, RepositoryUpdate
+from app.db.models import Incident, Repository
+from app.db.session import get_db
+from app.providers import get_provider
+from app.providers.github.client import GitHubError, parse_repo, parse_run_url
+from app.services.ingest import CLOSED_STATUSES, upsert_repository
+
+router = APIRouter(prefix="/api", tags=["repositories"])
+
+RunEnqueuer = Callable[[str, str, str, int, int | None], None]
+
+
+def get_run_enqueuer() -> RunEnqueuer:
+    from workers.tasks import ingest_failed_run
+
+    def enqueue(provider: str, owner: str, name: str, run_id: int, installation_id: int | None) -> None:
+        ingest_failed_run.delay(provider, owner, name, run_id, installation_id)
+
+    return enqueue
+
+
+def _out(db: Session, repo: Repository) -> RepositoryOut:
+    open_count = db.scalar(
+        select(func.count(Incident.id)).where(
+            Incident.repository_id == repo.id, Incident.status.notin_([s.value for s in CLOSED_STATUSES])
+        )
+    )
+    return RepositoryOut.model_validate(repo).model_copy(update={"open_incidents": open_count or 0})
+
+
+@router.get("/repos", response_model=list[RepositoryOut])
+def list_repos(db: Annotated[Session, Depends(get_db)]) -> list[RepositoryOut]:
+    repos = db.scalars(select(Repository).order_by(Repository.owner, Repository.name)).all()
+    return [_out(db, r) for r in repos]
+
+
+@router.post("/repos", response_model=RepositoryOut, status_code=status.HTTP_201_CREATED)
+def connect_repo(body: RepositoryCreate, db: Annotated[Session, Depends(get_db)]) -> RepositoryOut:
+    try:
+        ref = parse_repo(body.repo)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    client = get_provider(ref.provider)
+    try:
+        info = client.get_repo(ref)
+    except GitHubError as exc:
+        detail = "Repository not found or not accessible with the configured GitHub token"
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{detail} ({exc.status})") from exc
+    finally:
+        client.close()
+    repo = upsert_repository(db, ref, default_branch=info.get("default_branch"))
+    repo.enabled = True
+    db.commit()
+    return _out(db, repo)
+
+
+@router.patch("/repos/{repo_id}", response_model=RepositoryOut)
+def update_repo(repo_id: uuid.UUID, body: RepositoryUpdate, db: Annotated[Session, Depends(get_db)]) -> RepositoryOut:
+    repo = db.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Repository not found")
+    if body.enabled is not None:
+        repo.enabled = body.enabled
+    db.commit()
+    return _out(db, repo)
+
+
+@router.post("/analyze-url", status_code=status.HTTP_202_ACCEPTED)
+def analyze_url(
+    body: AnalyzeUrlRequest,
+    db: Annotated[Session, Depends(get_db)],
+    enqueue: Annotated[RunEnqueuer, Depends(get_run_enqueuer)],
+) -> dict[str, str]:
+    """Analyse any GitHub Actions run by URL. The repository is registered if it is new."""
+    try:
+        ref, run_id = parse_run_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    repo = upsert_repository(db, ref)
+    if not repo.enabled:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{ref.full_name} is disabled")
+    db.commit()
+    enqueue(ref.provider, ref.owner, ref.name, run_id, repo.installation_id)
+    return {"status": "queued", "repo": ref.full_name, "run_id": str(run_id)}

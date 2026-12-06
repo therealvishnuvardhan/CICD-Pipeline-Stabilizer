@@ -19,7 +19,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <aside className="w-56 shrink-0 border-r border-slate-200 p-4 dark:border-slate-800">
           <div className="mb-6 px-3">
             <p className="text-sm font-semibold">Pipeline Stabilizer</p>
-            <p className="text-xs text-slate-500">v0.1 · Phase 0</p>
+            <p className="text-xs text-slate-500">v0.2 · Phase 2</p>
           </div>
           <Suspense fallback={<SidebarNavFallback />}>
             <SidebarNav />

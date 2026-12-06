@@ -3,7 +3,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import health, webhooks
+from app.api import events, health, incidents, repos, webhooks
 from app.config import get_settings
 from app.log import configure_logging
 
@@ -22,6 +22,9 @@ def create_app() -> FastAPI:
     )
     app.include_router(health.router)
     app.include_router(webhooks.router)
+    app.include_router(repos.router)
+    app.include_router(incidents.router)
+    app.include_router(events.router)
     return app
 
 

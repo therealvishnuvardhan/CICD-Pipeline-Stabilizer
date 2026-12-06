@@ -14,6 +14,13 @@ from app.config import get_settings
 ModelTier = Literal["fast", "smart"]
 
 
+def llm_configured() -> bool:
+    settings = get_settings()
+    if settings.llm_provider == "gemini":
+        return settings.gemini_api_key is not None and bool(settings.gemini_api_key.get_secret_value())
+    return False
+
+
 def get_chat_model(tier: ModelTier = "fast") -> BaseChatModel:
     settings = get_settings()
     if settings.llm_provider == "gemini":

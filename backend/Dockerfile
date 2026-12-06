@@ -15,7 +15,7 @@ RUN uv sync --frozen --no-install-project
 
 COPY . .
 
-RUN useradd --create-home appuser
+RUN useradd --create-home appuser && mkdir -p /data && chown appuser /data
 USER appuser
 
 EXPOSE 8000

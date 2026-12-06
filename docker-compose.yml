@@ -6,8 +6,10 @@ x-backend: &backend
   environment:
     DATABASE_URL: postgresql+psycopg://stabilizer:stabilizer@db:5432/stabilizer
     REDIS_URL: redis://redis:6379/0
+    DATA_DIR: /data
   volumes:
     - ./backend:/app
+    - appdata:/data
   depends_on:
     db:
       condition: service_healthy
@@ -60,6 +62,13 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  beat:  # schedules the polling fallback for missed webhooks
+    <<: *backend
+    command: celery -A workers.celery_app beat --loglevel=INFO --schedule /tmp/celerybeat-schedule
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
   frontend:
     build: ./frontend
     environment:
@@ -88,3 +97,4 @@ services:
 
 volumes:
   pgdata:
+  appdata:

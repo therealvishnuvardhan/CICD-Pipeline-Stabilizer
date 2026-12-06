@@ -119,10 +119,13 @@ def test_worker_processes_delivery(
 ) -> None:
     post(client, FAILED_RUN)
     monkeypatch.setattr(tasks, "get_sessionmaker", lambda: session_factory)
+    dispatched: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(tasks.ingest_failed_run, "delay", lambda *args: dispatched.append(args))
 
     result = tasks.process_webhook_delivery.apply(args=[queued[0]]).get()
 
     assert result is not None and result["run_id"] == 42
+    assert dispatched == [("github", "octo", "sample-python", 42, None)]
     with session_factory() as s:
         delivery = s.scalar(select(WebhookDelivery))
         assert delivery is not None and delivery.processed_at is not None

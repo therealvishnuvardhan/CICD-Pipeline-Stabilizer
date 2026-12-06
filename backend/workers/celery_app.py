@@ -20,6 +20,11 @@ celery_app.conf.update(
     timezone="UTC",
 )
 
+if settings.poll_interval_seconds > 0:
+    celery_app.conf.beat_schedule = {
+        "poll-failed-runs": {"task": "runs.poll", "schedule": float(settings.poll_interval_seconds)},
+    }
+
 
 @setup_logging.connect
 def _configure_worker_logging(**_: object) -> None:

@@ -5,8 +5,14 @@ after you approve it in the UI — commits it to a branch and opens a pull reque
 
 Full plan: [docs/CICD_Pipeline_Stabilizer_Plan.pdf](docs/CICD_Pipeline_Stabilizer_Plan.pdf)
 
-**Status: Phase 0 (foundations).** Webhooks are received, verified, stored and processed by a
-worker that recognises failed workflow runs. Diagnosis and patches arrive in Phases 1–3.
+**Status: Phase 2 done.**
+
+| Phase | What works |
+|---|---|
+| 0 Foundations | Docker stack, signed GitHub webhooks, Redis queue, workers, database |
+| 1 Detection & triage | Failed runs are fetched from GitHub (webhook, polling fallback, or "analyse by URL"); logs are cleaned, **secrets redacted**, the failing step and error lines extracted; repeat failures are grouped into one incident; live UI for incidents and repositories |
+| 2 Agent | A LangGraph agent on Gemini classifies the failure, reads the repository with tools, writes a minimal patch and checks that it applies (retrying with the error if not). Infra/flaky failures get a recommendation instead of a patch. Eval set + runner |
+| 3 Next | Approve in the UI, then branch, commit and pull request |
 
 ## Stack
 
@@ -37,6 +43,8 @@ Docker Desktop, plus (for running things outside Docker) [uv](https://docs.astra
 cp .env.example .env
 ```
 Fill in at least:
+- `GITHUB_TOKEN` — a fine-grained token with **Actions: read** and **Contents: read** on the repos to watch.
+  Needed even for public repos: GitHub only serves job logs to authenticated requests.
 - `GITHUB_WEBHOOK_SECRET` — any long random string: `python -c "import secrets; print(secrets.token_hex(32))"`
 - `GEMINI_API_KEY` — from https://aistudio.google.com/apikey
 - `SMEE_URL` — create a channel at https://smee.io/new (forwards GitHub webhooks to your machine)
@@ -73,7 +81,34 @@ If the default model isn't available to you, change `GEMINI_MODEL_FAST` / `GEMIN
    docker compose logs -f worker
    ```
 
-A GitHub App replaces the per-repo webhook in Phase 1.
+Without a webhook, connected repositories are polled every 5 minutes (`POLL_INTERVAL_SECONDS`).
+You can also paste any run URL into **Incidents → Analyse a failed run by URL**.
+
+### 6. What happens next
+The failure shows up under **Incidents** within seconds, with the failing step and a highlighted log
+excerpt. If `GEMINI_API_KEY` is set, the agent starts automatically (`AUTO_ANALYZE=true`): watch its
+steps live on the incident page, then read the diagnosis and the proposed patch.
+
+### 7. Measure the agent (evals)
+```bash
+cd backend
+uv run python -m scripts.run_evals            # 11 real breakages of the sample repos
+uv run python -m scripts.run_evals --case impossible_pin
+```
+It reports classification accuracy, how many patches apply, and token use. It runs against in-memory
+copies of the sample repos, so nothing touches GitHub. Expect a few minutes on the free tier.
+
+### API
+| Endpoint | Purpose |
+|---|---|
+| `POST /webhooks/github` | GitHub webhooks (signature verified) |
+| `GET/POST /api/repos`, `PATCH /api/repos/{id}` | List, connect, enable/disable repositories |
+| `POST /api/analyze-url` | Ingest any run by its GitHub URL |
+| `GET /api/incidents`, `GET /api/incidents/{id}` | Incidents with failures, excerpts, analysis, patches |
+| `POST /api/incidents/{id}/analyze` | (Re-)run the agent |
+| `GET /api/failures/{id}/log` | Full redacted job log |
+| `GET /api/stats` | Dashboard numbers |
+| `WS /ws/events` | Live updates |
 
 ## Development
 
@@ -82,7 +117,7 @@ A GitHub App replaces the per-repo webhook in Phase 1.
 cd backend
 uv run pytest -q          # tests use in-memory SQLite, no Docker needed
 uv run ruff check . && uv run ruff format .
-uv run mypy app workers scripts
+uv run mypy app workers scripts evals
 uv run alembic revision --autogenerate -m "describe change"   # after editing models
 
 # Frontend

@@ -9,7 +9,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, JSONType, Timestamps, UUIDPk
@@ -58,6 +58,7 @@ class WebhookDelivery(UUIDPk, Base):
 
 class Repository(UUIDPk, Timestamps, Base):
     __tablename__ = "repositories"
+    __table_args__ = (UniqueConstraint("provider", "owner", "name", name="uq_repositories_provider_owner_name"),)
 
     provider: Mapped[str] = mapped_column(String(32), default="github")
     owner: Mapped[str] = mapped_column(String(255))
@@ -76,11 +77,15 @@ class Repository(UUIDPk, Timestamps, Base):
 
 class PipelineRun(UUIDPk, Timestamps, Base):
     __tablename__ = "pipeline_runs"
+    __table_args__ = (
+        UniqueConstraint("repository_id", "provider_run_id", "run_attempt", name="uq_pipeline_runs_repo_run_attempt"),
+    )
 
     repository_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"))
     provider_run_id: Mapped[int] = mapped_column(BigInteger, index=True)
     run_attempt: Mapped[int] = mapped_column(Integer, default=1)
     workflow_name: Mapped[str] = mapped_column(String(255))
+    workflow_path: Mapped[str | None] = mapped_column(String(255))
     commit_sha: Mapped[str] = mapped_column(String(64))
     branch: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(32))
@@ -98,13 +103,23 @@ class FailureEvent(UUIDPk, Timestamps, Base):
 
     run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipeline_runs.id", ondelete="CASCADE"))
     incident_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("incidents.id", ondelete="SET NULL"))
+    provider_job_id: Mapped[int | None] = mapped_column(BigInteger)
     job_name: Mapped[str] = mapped_column(String(255))
+    job_url: Mapped[str | None] = mapped_column(Text)
     step_name: Mapped[str | None] = mapped_column(String(255))
     log_path: Mapped[str | None] = mapped_column(Text)
+    excerpt: Mapped[list[Any]] = mapped_column(JSONType, default=list)  # [{n, text, hl} | null (gap)]
+    primary_error: Mapped[str | None] = mapped_column(Text)
     error_signature: Mapped[str | None] = mapped_column(Text)
     fingerprint: Mapped[str | None] = mapped_column(String(64), index=True)
+    category_hint: Mapped[str | None] = mapped_column(String(32))
+    redactions: Mapped[int] = mapped_column(Integer, default=0)
 
     run: Mapped[PipelineRun] = relationship(back_populates="failures")
+
+    @property
+    def has_log(self) -> bool:
+        return self.log_path is not None
 
 
 class Incident(UUIDPk, Timestamps, Base):
@@ -117,10 +132,16 @@ class Incident(UUIDPk, Timestamps, Base):
     confidence: Mapped[float | None] = mapped_column(Float)
     summary: Mapped[str | None] = mapped_column(Text)
     root_cause: Mapped[str | None] = mapped_column(Text)
+    analysis: Mapped[dict[str, Any] | None] = mapped_column(JSONType)  # agent output and progress steps
     occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
     thread_id: Mapped[str | None] = mapped_column(String(128))  # LangGraph checkpoint thread
 
-    patches: Mapped[list["PatchProposal"]] = relationship(back_populates="incident")
+    repository: Mapped[Repository] = relationship()
+    failures: Mapped[list["FailureEvent"]] = relationship(order_by="FailureEvent.created_at.desc()")
+    patches: Mapped[list["PatchProposal"]] = relationship(
+        back_populates="incident", order_by="PatchProposal.version.desc()"
+    )
 
 
 class PatchProposal(UUIDPk, Timestamps, Base):

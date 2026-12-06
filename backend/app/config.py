@@ -19,7 +19,18 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://stabilizer:stabilizer@localhost:5433/stabilizer"
     redis_url: str = "redis://localhost:6379/0"
 
+    # Storage for redacted job logs
+    data_dir: str = "./data"
+
+    # Triage
+    triage_max_excerpt_lines: int = 250
+
+    # Polling fallback for missed webhooks (0 disables)
+    poll_interval_seconds: int = 300
+    poll_lookback_hours: int = 24
+
     # GitHub
+    github_api_url: str = "https://api.github.com"
     github_webhook_secret: SecretStr | None = None
     github_app_id: str | None = None
     github_app_private_key_path: str | None = None
@@ -32,6 +43,15 @@ class Settings(BaseSettings):
     gemini_model_fast: str = "gemini-3.5-flash"  # classification, summaries, tool loops
     gemini_model_smart: str = "gemini-3.5-flash"  # patch generation (switch to a Pro model if your plan has it)
     llm_temperature: float = 0.1
+    gemini_rpm: int = 10  # requests per minute per model, shared by all workers (free-tier safe)
+    llm_cache_ttl_seconds: int = 7 * 24 * 3600  # identical structured calls are answered from cache
+
+    # Agent
+    auto_analyze: bool = True  # analyse new incidents automatically when an LLM key is configured
+    agent_max_tool_calls: int = 8
+    agent_max_patch_attempts: int = 3
+    patch_max_files: int = 5
+    patch_max_changed_lines: int = 200
 
 
 @lru_cache
