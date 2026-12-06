@@ -74,3 +74,34 @@ def test_analyze_url_queues_run(client: TestClient, queued_runs: list[tuple[Any,
     assert res.status_code == 202
     assert queued_runs == [("github", "octo", "app", 123, None)]
     assert client.post("/api/analyze-url", json={"url": "https://example.com/x"}).status_code == 422
+
+
+def test_github_repos_marks_connected_ones(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.api.repos
+
+    class FakeClient:
+        def list_accessible_repos(self) -> list[dict[str, object]]:
+            return [
+                {"full_name": f"octo/{n}", "description": None, "private": n == "secret", "archived": False,
+                 "default_branch": "main", "language": "Python", "pushed_at": None, "html_url": None}
+                for n in ("app", "secret")
+            ]  # fmt: skip
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(app.api.repos, "GitHubClient", FakeClient)
+    monkeypatch.setattr(app.api.repos, "get_provider", lambda *_: FakeProviderForConnect())
+    assert client.post("/api/repos", json={"repo": "Octo/App"}).status_code == 201
+
+    repos = {r["full_name"]: r for r in client.get("/api/github/repos").json()}
+    assert repos["octo/app"]["connected_id"] is not None and repos["octo/app"]["enabled"] is True
+    assert repos["octo/secret"]["connected_id"] is None and repos["octo/secret"]["private"] is True
+
+
+class FakeProviderForConnect:
+    def get_repo(self, repo: object) -> dict[str, str]:
+        return {"default_branch": "main"}
+
+    def close(self) -> None:
+        pass

@@ -46,7 +46,8 @@ cp .env.example .env
 Fill in at least:
 - `GITHUB_TOKEN` — a fine-grained token on the repos to watch, with
   **Actions: read & write** (logs, re-running jobs), **Contents: read & write** (commits on fix branches),
-  **Pull requests: read & write**, **Checks: read** and **Metadata: read**.
+  **Pull requests: read & write** and **Metadata: read**. (If a **Checks: read** option is offered,
+  add it so PR status also covers non-Actions CI; without it, GitHub Actions results are used.)
   Needed even for public repos: GitHub only serves job logs to authenticated requests.
   The tool only ever writes to its own `stabilizer/…` branches; it never pushes to your main branch.
 - `GITHUB_WEBHOOK_SECRET` — any long random string: `python -c "import secrets; print(secrets.token_hex(32))"`
@@ -62,6 +63,12 @@ docker compose --profile tunnel up --build
 - Readiness: http://localhost:8000/health/ready
 
 Leave out `--profile tunnel` if you don't need webhooks from GitHub.
+
+After pulling changes that add frontend packages (`frontend/package.json`), rebuild with a fresh
+`node_modules` volume, or the UI fails with "Module not found":
+```bash
+docker compose up -d --build --renew-anon-volumes frontend
+```
 
 ### 4. Check Gemini
 ```bash
@@ -113,6 +120,18 @@ To require GitHub sign-in, create an OAuth app (**GitHub → Settings → Develo
 callback URL `http://localhost:8000/auth/callback`) and set `GITHUB_OAUTH_CLIENT_ID`,
 `GITHUB_OAUTH_CLIENT_SECRET`, `SESSION_SECRET` and `ALLOWED_GITHUB_USERS`. Then every page and action
 needs a signed-in, allowed user.
+
+### Tracing with LangSmith (optional)
+To see each agent run step by step (prompts, tool calls, tokens, timings), create a free account at
+https://smith.langchain.com, make an API key under **Settings → API Keys**, and set in `.env`:
+```
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=lsv2_...
+LANGSMITH_PROJECT=ci-stabilizer
+```
+Restart with `docker compose up -d`. Runs appear in that project, tagged with the incident id and
+repository; an analysis and its later review steps share one LangSmith thread. Traces contain the
+redacted log excerpts and the code the agent read, so leave tracing off for code you can't share.
 
 ### 8. Measure the agent (evals)
 ```bash

@@ -60,6 +60,7 @@ def run_info_from_payload(run: dict[str, Any]) -> RunInfo:
 
 class GitHubClient:
     def __init__(self, installation_id: int | None = None, transport: httpx.BaseTransport | None = None):
+        self._installation_id = installation_id
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if token := get_token(installation_id):
             headers["Authorization"] = f"Bearer {token}"
@@ -104,6 +105,39 @@ class GitHubClient:
     def get_repo(self, repo: RepoRef) -> dict[str, Any]:
         data: dict[str, Any] = self._get(f"/repos/{repo.full_name}").json()
         return data
+
+    def list_accessible_repos(self, limit: int = 300) -> list[dict[str, Any]]:
+        """Repositories this token (or GitHub App installation) can access, most recently pushed first."""
+        repos: list[dict[str, Any]] = []
+        page = 1
+        while len(repos) < limit:
+            if self._installation_id:
+                batch = self._get("/installation/repositories", per_page=100, page=page).json()["repositories"]
+            else:
+                batch = self._get(
+                    "/user/repos",
+                    per_page=100,
+                    page=page,
+                    sort="pushed",
+                    affiliation="owner,collaborator,organization_member",
+                ).json()
+            repos.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return [
+            {
+                "full_name": r["full_name"],
+                "description": r.get("description"),
+                "private": bool(r.get("private")),
+                "archived": bool(r.get("archived")),
+                "default_branch": r.get("default_branch") or "main",
+                "language": r.get("language"),
+                "pushed_at": r.get("pushed_at"),
+                "html_url": r.get("html_url"),
+            }
+            for r in repos[:limit]
+        ]
 
     # --- CI -------------------------------------------------------------------------------------
 
@@ -241,11 +275,22 @@ class GitHubClient:
         return data
 
     def get_check_runs(self, repo: RepoRef, sha: str) -> list[dict[str, Any]]:
-        data = self._get(f"/repos/{repo.full_name}/commits/{sha}/check-runs", per_page=100).json()
-        return [
-            {"name": c["name"], "status": c["status"], "conclusion": c.get("conclusion")}
-            for c in data.get("check_runs", [])
-        ]
+        """CI results for a commit. Uses the Checks API (all CI systems) when the token may read it, else
+        the Actions API (GitHub Actions only), which works with a token that has just Actions: read."""
+        try:
+            data = self._get(f"/repos/{repo.full_name}/commits/{sha}/check-runs", per_page=100).json()
+            return [
+                {"name": c["name"], "status": c["status"], "conclusion": c.get("conclusion")}
+                for c in data.get("check_runs", [])
+            ]
+        except GitHubError as exc:
+            if exc.status not in {403, 404}:
+                raise
+        runs = self._get(f"/repos/{repo.full_name}/actions/runs", head_sha=sha, per_page=100).json()
+        latest: dict[str, dict[str, Any]] = {}
+        for r in runs.get("workflow_runs", []):  # newest first; keep the latest attempt per workflow
+            latest.setdefault(r["name"], {"name": r["name"], "status": r["status"], "conclusion": r.get("conclusion")})
+        return list(latest.values())
 
     def rerun_failed_jobs(self, repo: RepoRef, run_id: int) -> None:
         self._send("POST", f"/repos/{repo.full_name}/actions/runs/{run_id}/rerun-failed-jobs")

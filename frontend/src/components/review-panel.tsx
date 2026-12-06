@@ -7,13 +7,13 @@ import { api, ApiError, type IncidentDetail, type Patch, type ReviewDecision } f
 
 const PatchEditor = dynamic(() => import("@/components/patch-editor"), {
   ssr: false,
-  loading: () => <p className="py-8 text-center text-xs text-slate-500">Loading editor…</p>,
+  loading: () => <p className="py-8 text-center text-xs text-muted">Loading editor…</p>,
 });
 
 const VALIDATION: Record<string, [string, string]> = {
-  applies: ["✓ applies cleanly to the failing commit", "text-emerald-600"],
-  verified: ["✓ verified in sandbox", "text-emerald-600"],
-  failed: ["✗ does not apply", "text-rose-600"],
+  applies: ["✓ applies cleanly to the failing commit", "text-teal"],
+  verified: ["✓ verified in sandbox", "text-teal"],
+  failed: ["✗ does not apply", "text-coral"],
 };
 
 const PATCH_STATUS: Record<Patch["status"], string> = {
@@ -72,9 +72,11 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
     // The agent finished without a patch (recommendation only, or it could not write one that applies).
     if (!canRegenerate || !incident.analysis?.root_cause) return null;
     return (
-      <section className="flex flex-col gap-3 rounded-xl border border-slate-200 p-5 dark:border-slate-800">
-        <h2 className="text-sm font-semibold">No patch yet</h2>
-        <p className="text-sm text-slate-500">The agent could not write a patch that applies. Give it a hint and try again.</p>
+      <section data-enter className="flex flex-col gap-3 card p-5">
+        <h2 className="text-sm font-extrabold tracking-tight">No patch yet</h2>
+        <p className="text-sm text-muted">
+          The agent could not write a patch that applies. Give it a hint and try again.
+        </p>
         <FeedbackBox
           value={text}
           onChange={setText}
@@ -83,17 +85,20 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
           submitLabel="Try again with this hint"
           onSubmit={() => submit({ decision: "regenerate", feedback: text })}
         />
-        {error && <p className="text-sm text-rose-600">{error}</p>}
+        {error && <p className="text-sm text-coral">{error}</p>}
       </section>
     );
   }
 
-  const [validationLabel, validationStyle] = VALIDATION[patch.validation_status] ?? [patch.validation_status, "text-slate-500"];
+  const [validationLabel, validationStyle] = VALIDATION[patch.validation_status] ?? [
+    patch.validation_status,
+    "text-muted",
+  ];
 
   return (
-    <section className="flex flex-col gap-3 rounded-xl border border-slate-200 p-5 dark:border-slate-800">
+    <section data-enter className="flex flex-col gap-3 card p-5">
       <div className="flex flex-wrap items-center gap-3">
-        <h2 className="text-sm font-semibold">Proposed patch</h2>
+        <h2 className="text-sm font-extrabold tracking-tight">Proposed patch</h2>
         {incident.patches.length > 1 ? (
           <select
             aria-label="Patch version"
@@ -103,7 +108,7 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
               setMode("view");
               setEdits({});
             }}
-            className="rounded-md border border-slate-300 bg-transparent px-2 py-1 text-xs dark:border-slate-700"
+            className="field min-h-0 rounded-full py-1 text-xs"
           >
             {incident.patches.map((p, i) => (
               <option key={p.id} value={i}>
@@ -112,25 +117,25 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
             ))}
           </select>
         ) : (
-          <span className="text-xs text-slate-500">
+          <span className="text-xs text-muted">
             v{patch.version} · {PATCH_STATUS[patch.status]}
           </span>
         )}
         {patch.risk_level && (
-          <span className={`text-xs ${risky ? "font-medium text-rose-600" : "text-slate-500"}`}>risk: {patch.risk_level}</span>
+          <span className={`text-xs ${risky ? "font-medium text-coral" : "text-muted"}`}>risk: {patch.risk_level}</span>
         )}
         <span className={`text-xs ${validationStyle}`}>{validationLabel}</span>
-        <span className="ml-auto text-xs text-slate-500">
+        <span className="ml-auto text-xs text-muted">
           {patch.files_changed.length} file(s) · {patch.model}
         </span>
       </div>
 
       {typeof patch.rationale.explanation === "string" && <p className="text-sm">{patch.rationale.explanation}</p>}
       {typeof patch.rationale.feedback === "string" && patch.rationale.feedback && (
-        <p className="text-xs text-slate-500">Written after reviewer feedback: “{patch.rationale.feedback}”</p>
+        <p className="text-xs text-muted">Written after reviewer feedback: “{patch.rationale.feedback}”</p>
       )}
       {Array.isArray(patch.rationale.notes) && patch.rationale.notes.length > 0 && (
-        <p className="text-xs text-amber-600">{(patch.rationale.notes as string[]).join(" ")}</p>
+        <p className="text-xs text-ochre">{(patch.rationale.notes as string[]).join(" ")}</p>
       )}
 
       {mode === "edit" && patch.files.length > 0 ? (
@@ -144,55 +149,41 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
       )}
 
       {typeof patch.rationale.test_plan === "string" && (
-        <p className="text-xs text-slate-500">
+        <p className="text-xs text-muted">
           <span className="font-medium">Test plan:</span> {patch.rationale.test_plan}
         </p>
       )}
 
       {incident.analysis?.pr_error && reviewable && (
-        <p className="rounded-md bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+        <p className="rounded-xl border border-coral/40 bg-coral/10 p-3 text-sm text-coral">
           Could not open the pull request: {incident.analysis.pr_error}
         </p>
       )}
 
       {reviewable && mode !== "feedback" && mode !== "reject" && (
-        <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
-          <button
-            onClick={approve}
-            disabled={busy}
-            className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-          >
-            {edited.length ? `Approve with my edits (${edited.length} file${edited.length > 1 ? "s" : ""})` : "Approve & open PR"}
+        <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
+          <button onClick={approve} disabled={busy} className="btn btn-success">
+            {edited.length
+              ? `Approve with my edits (${edited.length} file${edited.length > 1 ? "s" : ""})`
+              : "Approve & open PR"}
           </button>
           {patch.files.length > 0 && (
-            <button
-              onClick={() => setMode(mode === "edit" ? "view" : "edit")}
-              disabled={busy}
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-900"
-            >
+            <button onClick={() => setMode(mode === "edit" ? "view" : "edit")} disabled={busy} className="btn btn-sm">
               {mode === "edit" ? "Show diff" : "Edit before approving"}
             </button>
           )}
           {edited.length > 0 && (
-            <button onClick={() => setEdits({})} disabled={busy} className="text-xs text-slate-500 hover:underline">
+            <button onClick={() => setEdits({})} disabled={busy} className="text-xs text-muted hover:underline">
               Discard edits
             </button>
           )}
           <span className="ml-auto" />
           {canRegenerate && (
-            <button
-              onClick={() => setMode("feedback")}
-              disabled={busy}
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-900"
-            >
+            <button onClick={() => setMode("feedback")} disabled={busy} className="btn btn-sm">
               Request changes
             </button>
           )}
-          <button
-            onClick={() => setMode("reject")}
-            disabled={busy}
-            className="rounded-md border border-rose-300 px-3 py-1.5 text-xs text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950"
-          >
+          <button onClick={() => setMode("reject")} disabled={busy} className="btn btn-danger btn-sm">
             Reject
           </button>
         </div>
@@ -221,7 +212,7 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
           onCancel={() => setMode("view")}
         />
       )}
-      {error && <p className="text-sm text-rose-600">{error}</p>}
+      {error && <p className="text-sm text-coral">{error}</p>}
     </section>
   );
 }
@@ -238,27 +229,25 @@ function FeedbackBox(props: {
 }) {
   const required = !props.danger;
   return (
-    <div className="flex flex-col gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+    <div className="flex flex-col gap-2 border-t border-line pt-3">
       <textarea
         value={props.value}
         onChange={(e) => props.onChange(e.target.value)}
         placeholder={props.placeholder}
         rows={3}
         maxLength={4000}
-        className="rounded-md border border-slate-300 bg-transparent p-2 text-sm dark:border-slate-700"
+        className="field"
       />
       <div className="flex gap-2">
         <button
           onClick={props.onSubmit}
           disabled={props.busy || (required && !props.value.trim())}
-          className={`rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 ${
-            props.danger ? "bg-rose-600 hover:bg-rose-700" : "bg-slate-900 dark:bg-slate-100 dark:text-slate-900"
-          }`}
+          className={`btn btn-sm ${props.danger ? "btn-danger-solid" : "btn-primary"}`}
         >
           {props.busy ? "Sending…" : props.submitLabel}
         </button>
         {props.onCancel && (
-          <button onClick={props.onCancel} disabled={props.busy} className="text-xs text-slate-500 hover:underline">
+          <button onClick={props.onCancel} disabled={props.busy} className="text-xs text-muted hover:underline">
             Cancel
           </button>
         )}

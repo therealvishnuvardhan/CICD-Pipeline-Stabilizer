@@ -113,3 +113,28 @@ def test_commit_branch_and_pull_request(monkeypatch: pytest.MonkeyPatch) -> None
     assert calls[2][2] == {"message": "fix: a", "tree": "tree1", "parents": ["base1"]}
     # the branch existed already (422), so it is moved instead
     assert calls[-1] == ("PATCH", "/repos/octo/app/git/refs/heads/stabilizer/fix-1", {"sha": "commit1", "force": True})
+
+
+def test_check_runs_fall_back_to_actions_when_checks_permission_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "github_pat_test")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+
+    def checks_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/check-runs"):
+            return httpx.Response(403, json={"message": "Resource not accessible by personal access token"})
+        if request.url.path == "/repos/octo/app/actions/runs":
+            assert request.url.params["head_sha"] == "s1"
+            return httpx.Response(200, json={"workflow_runs": [
+                {"name": "CI", "status": "completed", "conclusion": "success"},
+                {"name": "CI", "status": "completed", "conclusion": "failure"},  # older attempt
+                {"name": "Lint", "status": "in_progress", "conclusion": None},
+            ]})  # fmt: skip
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    with GitHubClient(transport=httpx.MockTransport(checks_handler)) as client:
+        assert client.get_check_runs(REPO, "s1") == [
+            {"name": "CI", "status": "completed", "conclusion": "success"},
+            {"name": "Lint", "status": "in_progress", "conclusion": None},
+        ]

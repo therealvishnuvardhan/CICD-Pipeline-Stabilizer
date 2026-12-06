@@ -24,6 +24,7 @@ from app.log import get_logger
 from app.notify import notify
 from app.providers.base import Provider, RepoRef
 from app.services.pull_requests import branch_name, open_pull_request, pr_body, pr_title
+from app.tracing import run_config
 from app.triage import excerpt_to_text
 
 log = get_logger(__name__)
@@ -167,7 +168,7 @@ def run_analysis(
 
         tools = RepoTools(provider=provider, repo=ref, ref=run.commit_sha, log_path=log_path, base_ref=base_ref)
         graph = build_graph(AgentDeps(llm=llm, tools=tools, report=progress, open_pr=_pr_opener(provider, ref)))
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 40}
+        config = run_config(thread_id, str(incident_id), ref.full_name, "analyze")
         with _saver(saver) as cp:
             compiled = graph.compile(checkpointer=cp)
             final: AgentState = compiled.invoke(initial, config)
@@ -198,7 +199,7 @@ def resume_analysis(
     progress = _Progress(sessions, incident_id, steps)
     tools = RepoTools(provider=provider, repo=ref, ref="", log_path=log_path)
     graph = build_graph(AgentDeps(llm=llm, tools=tools, report=progress, open_pr=_pr_opener(provider, ref)))
-    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 40}
+    config = run_config(thread_id, str(incident_id), ref.full_name, f"review.{review.get('decision')}")
 
     try:
         with _saver(saver) as cp:

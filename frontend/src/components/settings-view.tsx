@@ -1,22 +1,62 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Bell, Bot, Info, ShieldCheck } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { GitHubMark } from "@/components/ui/app-shell";
 import { api, type SettingsView as View } from "@/lib/api";
 
-function Row({ label, value, ok }: { label: string; value: React.ReactNode; ok?: boolean }) {
+type Tone = "ok" | "warn" | "off";
+
+function Status({ tone, children }: { tone: Tone; children: ReactNode }) {
+  const style = {
+    ok: "bg-teal/15 text-teal",
+    warn: "bg-ochre/15 text-ochre",
+    off: "bg-inner text-muted border border-line",
+  }[tone];
   return (
-    <div className="flex justify-between gap-4 py-1.5 text-sm">
-      <span className="text-slate-500">{label}</span>
-      <span className={ok === false ? "text-amber-600" : ok ? "text-emerald-600" : ""}>{value}</span>
+    <span className={`chip ${style}`}>
+      <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+      {children}
+    </span>
+  );
+}
+
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex min-h-11 items-center justify-between gap-4 rounded-xl px-3 py-2 transition-colors hover:bg-inner">
+      <dt className="text-[13px] text-muted">{label}</dt>
+      <dd className="text-right text-[13px] font-bold">{children}</dd>
     </div>
   );
 }
 
-function Card({ title, children }: { title: string; children: React.ReactNode }) {
+function Mono({ children }: { children: ReactNode }) {
   return (
-    <section className="rounded-xl border border-slate-200 p-5 dark:border-slate-800">
-      <h2 className="mb-2 text-sm font-semibold">{title}</h2>
-      <div className="divide-y divide-slate-100 dark:divide-slate-900">{children}</div>
+    <code className="rounded-md border border-line bg-inner px-1.5 py-0.5 font-mono text-[11.5px]">{children}</code>
+  );
+}
+
+function Panel({
+  icon,
+  title,
+  description,
+  children,
+}: {
+  icon: ReactNode;
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <section data-enter className="card glass-hover flex flex-col gap-3 p-5">
+      <header className="flex items-center gap-3 px-1">
+        <span className="icon-tile">{icon}</span>
+        <div>
+          <h2 className="text-[15px] font-extrabold tracking-tight">{title}</h2>
+          <p className="text-xs text-muted">{description}</p>
+        </div>
+      </header>
+      <dl className="flex flex-col">{children}</dl>
     </section>
   );
 }
@@ -32,49 +72,113 @@ export function SettingsView() {
       .catch((e: Error) => setError(e.message));
   }, []);
 
-  if (error) return <p className="text-sm text-rose-600">Could not load settings: {error}</p>;
-  if (!s) return <p className="text-sm text-slate-500">Loading…</p>;
+  if (error) return <p className="card p-5 text-sm text-coral">Could not load settings: {error}</p>;
+  if (!s)
+    return (
+      <div className="grid gap-4 lg:grid-cols-2" aria-hidden="true">
+        {Array.from({ length: 4 }, (_, i) => (
+          <div key={i} className="card h-64 animate-pulse opacity-60" />
+        ))}
+      </div>
+    );
+
+  const access = s.github.mode === "app" ? "GitHub App" : s.github.mode === "token" ? "Personal access token" : null;
 
   return (
-    <div className="grid max-w-4xl gap-4 md:grid-cols-2">
-      <Card title="AI model">
-        <Row label="Provider" value={s.llm.provider} />
-        <Row label="API key" value={s.llm.configured ? "set" : "missing: set GEMINI_API_KEY"} ok={s.llm.configured} />
-        <Row label="Fast model" value={<code>{s.llm.model_fast}</code>} />
-        <Row label="Patch model" value={<code>{s.llm.model_smart}</code>} />
-        <Row label="Rate limit" value={`${s.llm.requests_per_minute} requests / min`} />
-        <Row label="Analyse new incidents" value={s.llm.auto_analyze ? "automatically" : "on request"} />
-      </Card>
-      <Card title="GitHub">
-        <Row
-          label="Access"
-          value={s.github.mode === "app" ? "GitHub App" : s.github.mode === "token" ? "personal access token" : "missing: set GITHUB_TOKEN"}
-          ok={s.github.mode !== null}
-        />
-        <Row label="Webhook secret" value={s.github.webhook_secret_set ? "set" : "missing"} ok={s.github.webhook_secret_set} />
-        <Row
-          label="Polling fallback"
-          value={s.github.poll_interval_seconds > 0 ? `every ${Math.round(s.github.poll_interval_seconds / 60)} min` : "off"}
-        />
-        <Row label="PR label" value={<code>{s.github.pr_label}</code>} />
-      </Card>
-      <Card title="Patch policy">
-        <Row label="Max files per patch" value={s.patch_policy.max_files} />
-        <Row label="Max changed lines" value={s.patch_policy.max_changed_lines} />
-        <Row label="Attempts to write a patch that applies" value={s.patch_policy.max_attempts} />
-        <Row label="Max repository reads per analysis" value={s.patch_policy.max_tool_calls} />
-      </Card>
-      <Card title="Access & notifications">
-        <Row
-          label="GitHub sign-in"
-          value={s.sign_in.enabled ? `on · ${s.sign_in.allowed_users} allowed user(s)` : "off (local mode)"}
-          ok={s.sign_in.enabled ? s.sign_in.allowed_users > 0 : undefined}
-        />
-        <Row label="Slack / Discord" value={s.notifications.configured ? "configured" : "off"} />
-      </Card>
-      <p className="text-xs text-slate-500 md:col-span-2">
-        Settings are read from <code>.env</code>. Change them there and restart the stack with{" "}
-        <code>docker compose up -d</code>. Secret values are never shown here.
+    <div className="flex flex-col gap-4">
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Panel
+          icon={<Bot className="size-4" aria-hidden="true" />}
+          title="AI model"
+          description="Which model diagnoses failures and writes patches"
+        >
+          <Row label="Provider">
+            <span className="capitalize">{s.llm.provider}</span>
+          </Row>
+          <Row label="API key">
+            {s.llm.configured ? <Status tone="ok">Set</Status> : <Status tone="warn">Missing GEMINI_API_KEY</Status>}
+          </Row>
+          <Row label="Fast model">
+            <Mono>{s.llm.model_fast}</Mono>
+          </Row>
+          <Row label="Patch model">
+            <Mono>{s.llm.model_smart}</Mono>
+          </Row>
+          <Row label="Rate limit">{s.llm.requests_per_minute} req / min</Row>
+          <Row label="New incidents">
+            {s.llm.auto_analyze ? (
+              <Status tone="ok">Analysed automatically</Status>
+            ) : (
+              <Status tone="off">On request</Status>
+            )}
+          </Row>
+        </Panel>
+
+        <Panel
+          icon={<GitHubMark className="size-4" />}
+          title="GitHub"
+          description="How failures are detected and fixes are pushed"
+        >
+          <Row label="Access">
+            {access ? <Status tone="ok">{access}</Status> : <Status tone="warn">Missing GITHUB_TOKEN</Status>}
+          </Row>
+          <Row label="Webhook secret">
+            {s.github.webhook_secret_set ? <Status tone="ok">Set</Status> : <Status tone="warn">Missing</Status>}
+          </Row>
+          <Row label="Polling fallback">
+            {s.github.poll_interval_seconds > 0 ? (
+              `Every ${Math.round(s.github.poll_interval_seconds / 60)} min`
+            ) : (
+              <Status tone="off">Off</Status>
+            )}
+          </Row>
+          <Row label="Pull request label">
+            <Mono>{s.github.pr_label}</Mono>
+          </Row>
+        </Panel>
+
+        <Panel
+          icon={<ShieldCheck className="size-4" aria-hidden="true" />}
+          title="Patch policy"
+          description="Limits every proposed fix must stay within"
+        >
+          <Row label="Files per patch">≤ {s.patch_policy.max_files}</Row>
+          <Row label="Changed lines">≤ {s.patch_policy.max_changed_lines}</Row>
+          <Row label="Attempts to produce a clean patch">{s.patch_policy.max_attempts}</Row>
+          <Row label="Repository reads per analysis">≤ {s.patch_policy.max_tool_calls}</Row>
+        </Panel>
+
+        <Panel
+          icon={<Bell className="size-4" aria-hidden="true" />}
+          title="Access, alerts & tracing"
+          description="Who can sign in and where events go"
+        >
+          <Row label="GitHub sign-in">
+            {s.sign_in.enabled ? (
+              <Status tone={s.sign_in.allowed_users > 0 ? "ok" : "warn"}>On · {s.sign_in.allowed_users} allowed</Status>
+            ) : (
+              <Status tone="off">Off · local mode</Status>
+            )}
+          </Row>
+          <Row label="Slack / Discord">
+            {s.notifications.configured ? <Status tone="ok">Configured</Status> : <Status tone="off">Off</Status>}
+          </Row>
+          <Row label="LangSmith tracing">
+            {s.tracing.langsmith ? (
+              <Status tone="ok">On · {s.tracing.project}</Status>
+            ) : (
+              <Status tone="off">Off</Status>
+            )}
+          </Row>
+        </Panel>
+      </div>
+
+      <p data-enter className="card flex items-center gap-3 px-5 py-3.5 text-xs text-muted">
+        <Info className="size-4 shrink-0" aria-hidden="true" />
+        <span>
+          Settings come from <Mono>.env</Mono>. Change them there and restart with <Mono>docker compose up -d</Mono>.
+          Secret values are never shown here.
+        </span>
       </p>
     </div>
   );

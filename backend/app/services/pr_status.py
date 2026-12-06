@@ -33,6 +33,9 @@ def aggregate_checks(checks: list[dict[str, str | None]]) -> str:
 
 
 def refresh_pull_request(session: Session, provider: Provider, pr: PullRequest) -> bool:
+    # A webhook burst (check_suite + workflow_run + pull_request) refreshes the same PR concurrently.
+    # Lock the row so only one of them records each change.
+    session.refresh(pr, with_for_update=True)
     incident = session.get(Incident, pr.incident_id)
     assert incident is not None
     repo = incident.repository

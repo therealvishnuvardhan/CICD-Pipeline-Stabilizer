@@ -30,6 +30,7 @@ from app.llm.runtime import LangChainRuntime  # noqa: E402
 from app.providers.base import RepoRef  # noqa: E402
 from app.services.analysis import run_analysis  # noqa: E402
 from app.services.ingest import ingest_run  # noqa: E402
+from app.tracing import configure_tracing  # noqa: E402
 from evals.cases import EVAL_CASES, LOGS, EvalCase  # noqa: E402
 from tests.fakes import FakeProvider  # noqa: E402
 
@@ -86,6 +87,7 @@ def main() -> int:
     args = parser.parse_args()
 
     get_settings.cache_clear()
+    configure_tracing()  # eval runs show up in LangSmith too, when it is configured
     if not llm_configured():
         print("GEMINI_API_KEY is not set (in .env or the environment).")
         return 1

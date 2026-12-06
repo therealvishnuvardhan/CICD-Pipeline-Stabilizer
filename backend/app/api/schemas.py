@@ -24,6 +24,19 @@ class RepositoryOut(ORM):
     open_incidents: int = 0
 
 
+class GitHubRepoOut(BaseModel):
+    full_name: str
+    description: str | None
+    private: bool
+    archived: bool
+    default_branch: str
+    language: str | None
+    pushed_at: str | None
+    html_url: str | None
+    connected_id: uuid.UUID | None = None  # set when this repository is already connected
+    enabled: bool = False
+
+
 class RepositoryCreate(BaseModel):
     repo: str  # "owner/name" or a GitHub URL
 

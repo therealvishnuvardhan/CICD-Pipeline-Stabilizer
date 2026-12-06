@@ -99,6 +99,19 @@ export type ReviewDecision = {
   files?: Record<string, string>;
 };
 
+export type GitHubRepo = {
+  full_name: string;
+  description: string | null;
+  private: boolean;
+  archived: boolean;
+  default_branch: string;
+  language: string | null;
+  pushed_at: string | null;
+  html_url: string | null;
+  connected_id: string | null;
+  enabled: boolean;
+};
+
 export type Me = { auth_enabled: boolean; user: string | null };
 
 export type SettingsView = {
@@ -110,10 +123,16 @@ export type SettingsView = {
     requests_per_minute: number;
     auto_analyze: boolean;
   };
-  github: { mode: "app" | "token" | null; webhook_secret_set: boolean; poll_interval_seconds: number; pr_label: string };
+  github: {
+    mode: "app" | "token" | null;
+    webhook_secret_set: boolean;
+    poll_interval_seconds: number;
+    pr_label: string;
+  };
   patch_policy: { max_files: number; max_changed_lines: number; max_attempts: number; max_tool_calls: number };
   sign_in: { enabled: boolean; allowed_users: number };
   notifications: { configured: boolean };
+  tracing: { langsmith: boolean; project: string };
 };
 
 export type IncidentSummary = {
@@ -167,7 +186,10 @@ export type Stats = {
 export type LiveEvent = { type: string; incident_id?: string; [key: string]: unknown };
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
     super(message);
   }
 }
@@ -201,6 +223,7 @@ export const api = {
   incident: (id: string) => request<IncidentDetail>(`/api/incidents/${id}`),
   analyze: (id: string) => request<{ status: string }>(`/api/incidents/${id}/analyze`, { method: "POST" }),
   repos: () => request<Repository[]>("/api/repos"),
+  githubRepos: () => request<GitHubRepo[]>("/api/github/repos"),
   connectRepo: (repo: string) => request<Repository>("/api/repos", { method: "POST", body: JSON.stringify({ repo }) }),
   updateRepo: (id: string, body: { enabled: boolean }) =>
     request<Repository>(`/api/repos/${id}`, { method: "PATCH", body: JSON.stringify(body) }),

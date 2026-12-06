@@ -5,6 +5,7 @@ from celery.signals import setup_logging
 
 from app.config import get_settings
 from app.log import configure_logging
+from app.tracing import configure_tracing
 
 settings = get_settings()
 
@@ -25,6 +26,9 @@ if settings.poll_interval_seconds > 0:
         "poll-failed-runs": {"task": "runs.poll", "schedule": float(settings.poll_interval_seconds)},
         "refresh-pull-requests": {"task": "prs.refresh", "schedule": float(settings.poll_interval_seconds)},
     }
+
+
+configure_tracing()
 
 
 @setup_logging.connect

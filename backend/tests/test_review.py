@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import Approval, AuditLog, Incident, IncidentStatus, PatchProposal, PatchStatus, PullRequest
+from app.providers.base import RepoRef
 from app.services.analysis import resume_analysis, run_analysis
 from app.services.pr_status import aggregate_checks, refresh_pull_request
 from tests.fakes import FakeProvider
@@ -352,3 +353,55 @@ def test_regenerate_is_refused_after_a_recommendation(
 
     res = client.post(f"/api/incidents/{incident_id}/review", json={"decision": "regenerate", "feedback": "x"})
     assert res.status_code == 409 and "re-analyse" in res.json()["detail"]
+
+
+def test_merged_incident_cannot_be_reanalysed_and_fix_is_not_applied_twice(
+    client: TestClient,
+    session_factory: sessionmaker[Session],
+    saver: InMemorySaver,
+    paused: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.pull_requests import PRConflictError, open_pull_request
+
+    gh, incident_id = paused
+    patch = _patch(session_factory, incident_id)
+    resume_analysis(session_factory, incident_id, gh, ScriptedLLM([]), _approve(patch), saver)
+    gh.pulls[1].update({"state": "closed", "merged": True})
+    with session_factory() as s:
+        refresh_pull_request(s, gh, s.scalars(select(PullRequest)).one())
+
+    monkeypatch.setattr("app.api.incidents.llm_configured", lambda: True)
+    res = client.post(f"/api/incidents/{incident_id}/analyze")
+    assert res.status_code == 409 and "#1" in res.json()["detail"] and "merged" in res.json()["detail"]
+
+    # Even if asked directly, a patch whose result is already on the branch is refused.
+    gh.ref_files["head-main"] = {"tests/test_core.py": FIXED}
+    with pytest.raises(PRConflictError, match="already contains this fix"):
+        open_pull_request(gh, RepoRef("github", "octo", "app"), "main", "stabilizer/x", patch.files, "t", "b")
+
+
+def test_tracing_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from app.config import get_settings
+    from app.tracing import configure_tracing, run_config, tracing_enabled
+
+    configure_tracing()
+    assert not tracing_enabled() and os.environ["LANGSMITH_TRACING"] == "false"
+
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "lsv2_test")
+    get_settings.cache_clear()
+    configure_tracing()
+    assert tracing_enabled() and os.environ["LANGSMITH_PROJECT"] == "ci-stabilizer"
+    config = run_config("t1", "i1", "octo/app", "analyze")
+    assert config["metadata"] == {"incident_id": "i1", "repo": "octo/app", "thread_id": "t1"}
+    assert config["configurable"] == {"thread_id": "t1"}
+
+
+def test_failed_sign_in_returns_to_the_login_page(oauth: None, client: TestClient) -> None:
+    res = client.get("/auth/callback", params={"code": "x", "state": "forged"}, follow_redirects=False)
+    assert res.status_code == 307 and res.headers["location"].startswith("http://localhost:3000/login?error=")
+    cancelled = client.get("/auth/callback", params={"error": "access_denied"}, follow_redirects=False)
+    assert "cancelled" in cancelled.headers["location"]

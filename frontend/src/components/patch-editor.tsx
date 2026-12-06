@@ -2,7 +2,8 @@
 
 // Monaco reads `window` when imported, so this module is only ever loaded with next/dynamic({ ssr: false }).
 import { DiffEditor } from "@monaco-editor/react";
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
+import { useTheme } from "@/lib/theme";
 import type { PatchFile } from "@/lib/api";
 
 const LANGUAGES: Record<string, string> = {
@@ -29,18 +30,6 @@ function language(path: string): string {
   return LANGUAGES[name] ?? LANGUAGES[name.split(".").pop() ?? ""] ?? "plaintext";
 }
 
-const DARK = "(prefers-color-scheme: dark)";
-
-function subscribe(onChange: () => void): () => void {
-  const query = window.matchMedia(DARK);
-  query.addEventListener("change", onChange);
-  return () => query.removeEventListener("change", onChange);
-}
-
-function useDarkMode(): boolean {
-  return useSyncExternalStore(subscribe, () => window.matchMedia(DARK).matches, () => false);
-}
-
 /** Side-by-side diff per file: the left side is the failing commit (read-only), the right side is editable. */
 export default function PatchEditor({
   files,
@@ -52,7 +41,7 @@ export default function PatchEditor({
   onChange: (path: string, content: string) => void;
 }) {
   const [active, setActive] = useState(files[0]?.path ?? "");
-  const dark = useDarkMode();
+  const dark = useTheme() === "dark";
   const file = files.find((f) => f.path === active) ?? files[0];
   if (!file) return null;
 
@@ -65,9 +54,7 @@ export default function PatchEditor({
               key={f.path}
               onClick={() => setActive(f.path)}
               className={`rounded px-2 py-1 font-mono text-xs ${
-                f.path === file.path
-                  ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                  : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                f.path === file.path ? "bg-primary text-primary-ink" : "text-muted hover:bg-inner"
               }`}
             >
               {f.path}
@@ -76,7 +63,7 @@ export default function PatchEditor({
           ))}
         </div>
       )}
-      <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
+      <div className="overflow-hidden rounded-xl border border-line">
         <DiffEditor
           key={file.path}
           height="420px"

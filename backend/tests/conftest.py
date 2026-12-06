@@ -19,12 +19,19 @@ WEBHOOK_SECRET = "test-webhook-secret"
 
 @pytest.fixture(autouse=True)
 def _settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    from app.config import Settings
+
+    # Never read the developer's real .env in tests: it holds real keys and turns on sign-in.
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", WEBHOOK_SECRET)
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GITHUB_TOKEN", "")
     monkeypatch.setenv("GEMINI_API_KEY", "")
-    monkeypatch.setenv("DATABASE_URL", "sqlite://")  # tests use SQLite and an in-memory agent checkpointer
+    monkeypatch.setenv("DATABASE_URL", "sqlite://")
+    monkeypatch.setenv(
+        "LANGSMITH_TRACING", "false"
+    )  # tests never send traces  # tests use SQLite and an in-memory agent checkpointer
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

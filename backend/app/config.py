@@ -68,6 +68,12 @@ class Settings(BaseSettings):
     # Notifications (optional): a Slack or Discord incoming-webhook URL
     notify_webhook_url: SecretStr | None = None
 
+    # LangSmith tracing of agent runs (optional). Sends prompts (redacted logs, repo code) to LangSmith.
+    langsmith_tracing: bool = False
+    langsmith_api_key: SecretStr | None = None
+    langsmith_project: str = "ci-stabilizer"
+    langsmith_endpoint: str | None = None  # e.g. https://eu.api.smith.langchain.com for the EU region
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -8,7 +8,7 @@ async function Detail({ params }: { params: Promise<{ id: string }> }) {
 
 export default function IncidentPage({ params }: PageProps<"/incidents/[id]">) {
   return (
-    <Suspense fallback={<p className="text-sm text-slate-500">Loading…</p>}>
+    <Suspense fallback={<p className="text-sm text-muted">Loading…</p>}>
       <Detail params={params} />
     </Suspense>
   );

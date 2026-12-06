@@ -97,6 +97,14 @@ def analyze_incident(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Incident not found")
     if incident.status in {IncidentStatus.ANALYZING, IncidentStatus.APPROVED}:
         raise HTTPException(status.HTTP_409_CONFLICT, "This incident is already being worked on")
+    pr = next((p for p in incident.pull_requests if p.state in {"open", "merged"}), None)
+    if pr is not None:
+        # Re-analysing would diagnose the old failing commit again and propose the same fix a second time.
+        # A new failure after the fix opens a new incident instead.
+        state = "was merged" if pr.merged else "is open"
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"Pull request #{pr.provider_pr_number} for this incident {state}"
+        )
     incident.status = IncidentStatus.ANALYZING
     incident.analysis = {"steps": [{"node": "queued", "message": "Waiting for a worker", "at": ""}]}
     db.commit()

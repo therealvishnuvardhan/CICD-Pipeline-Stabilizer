@@ -1,112 +1,401 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { api, type Repository } from "@/lib/api";
+import {
+  Activity,
+  ArrowUpRight,
+  Eye,
+  FolderGit2,
+  Link as LinkIcon,
+  Lock,
+  Search,
+  Siren,
+  type LucideIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, type GitHubRepo, type Repository } from "@/lib/api";
+import { timeAgo } from "@/lib/format";
 
-export function RepositoryManager() {
-  const [repos, setRepos] = useState<Repository[] | null>(null);
+type Filter = "all" | "watched" | "unwatched";
+
+const RUN_URL = /\/actions\/runs\/\d+/;
+const PAGE = 12;
+
+const LANGUAGE_COLORS: Record<string, string> = {
+  Python: "#3572A5",
+  TypeScript: "#3178c6",
+  JavaScript: "#e3b341",
+  Java: "#b07219",
+  Go: "#00ADD8",
+  Rust: "#dea584",
+  "C++": "#f34b7d",
+  C: "#8a8a8a",
+  "C#": "#178600",
+  HTML: "#e34c26",
+  CSS: "#663399",
+  Shell: "#89e051",
+  Kotlin: "#A97BFF",
+  Dart: "#00B4AB",
+  "Jupyter Notebook": "#DA5B0B",
+  Ruby: "#cc342d",
+  PHP: "#4F5D95",
+  Swift: "#F05138",
+};
+
+/** Paste a repository link (connects it) or a failed-run link (analyses that run). */
+export function PasteLink({ onDone }: { onDone?: () => void }) {
   const [value, setValue] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const isRun = RUN_URL.test(value);
 
-  const load = useCallback(() => {
-    api.repos().then(setRepos).catch((e: Error) => setError(e.message));
-  }, []);
-  useEffect(load, [load]);
-
-  const connect = async (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
-    setError(null);
+    setMessage(null);
     try {
-      await api.connectRepo(value);
+      if (isRun) {
+        const res = await api.analyzeUrl(value.trim());
+        setMessage({ ok: true, text: `Queued run ${res.run_id} of ${res.repo}. It appears under Incidents shortly.` });
+      } else {
+        const repo = await api.connectRepo(value.trim());
+        setMessage({ ok: true, text: `Now watching ${repo.full_name}.` });
+      }
       setValue("");
-      load();
+      onDone?.();
     } catch (err) {
-      setError((err as Error).message);
+      setMessage({ ok: false, text: (err as Error).message });
     } finally {
       setBusy(false);
     }
   };
 
-  const toggle = async (repo: Repository) => {
+  return (
+    <form data-enter onSubmit={submit} className="card flex flex-col gap-3 p-5">
+      <div className="flex items-center gap-3">
+        <span className="icon-tile">
+          <LinkIcon className="size-4" aria-hidden="true" />
+        </span>
+        <div>
+          <label htmlFor="paste-link" className="block text-sm font-extrabold tracking-tight">
+            Paste a link
+          </label>
+          <p className="text-xs text-muted">A repository to watch, or a failed run to analyse right away.</p>
+        </div>
+      </div>
+      <div className="pill-field">
+        <input
+          id="paste-link"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder="github.com/owner/repo  ·  …/actions/runs/123456789"
+          className="font-mono"
+        />
+        <button disabled={busy || !value.trim()} className="btn btn-primary min-h-[34px]">
+          {busy ? "Working…" : isRun ? "Analyse run" : "Watch"}
+        </button>
+      </div>
+      {message && <p className={`text-xs font-semibold ${message.ok ? "text-teal" : "text-coral"}`}>{message.text}</p>}
+    </form>
+  );
+}
+
+function WatchSwitch({ on, label, onClick, busy }: { on: boolean; label: string; onClick: () => void; busy: boolean }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      disabled={busy}
+      onClick={onClick}
+      className={`relative h-[22px] w-10 shrink-0 rounded-full border border-rim transition-colors duration-300 disabled:opacity-50 ${on ? "bg-teal" : "bg-track"}`}
+    >
+      <span
+        className={`absolute top-[2px] size-4 rounded-full bg-white shadow-[0_1px_3px_rgb(0_0_0/25%)] transition-all duration-300 ${on ? "left-[20px]" : "left-[2px]"}`}
+      />
+    </button>
+  );
+}
+
+function Summary({
+  icon: Icon,
+  label,
+  value,
+  accent,
+}: {
+  icon: LucideIcon;
+  label: string;
+  value: string;
+  accent?: boolean;
+}) {
+  return (
+    <div data-enter className={`flex items-center gap-3 px-4 py-3.5 ${accent ? "card-teal" : "card"}`}>
+      <span className={accent ? "grid size-[38px] place-items-center rounded-xl bg-white/15" : "icon-tile"}>
+        <Icon className="size-4" aria-hidden="true" />
+      </span>
+      <div className="min-w-0">
+        <strong className="block text-2xl leading-none font-extrabold tracking-[-0.04em]">{value}</strong>
+        <span className={`text-[11px] font-bold ${accent ? "text-white/80" : "text-muted"}`}>{label}</span>
+      </div>
+    </div>
+  );
+}
+
+function RepoTile({
+  repo,
+  openIncidents,
+  now,
+  busy,
+  onToggle,
+}: {
+  repo: GitHubRepo;
+  openIncidents: number;
+  now: number;
+  busy: boolean;
+  onToggle: () => void;
+}) {
+  const [owner, name] = repo.full_name.split("/");
+  const color = repo.language ? (LANGUAGE_COLORS[repo.language] ?? "var(--muted)") : null;
+  return (
+    <li
+      className={`card glass-hover flex min-h-[150px] flex-col gap-3 p-4 ${repo.enabled ? "border-[color-mix(in_srgb,var(--teal)_45%,var(--rim))]" : ""}`}
+    >
+      <div className="flex items-start gap-3">
+        <span className="icon-tile text-muted">
+          <FolderGit2 className="size-4" aria-hidden="true" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[11px] font-semibold text-muted">{owner}</p>
+          <a
+            href={repo.html_url ?? `https://github.com/${repo.full_name}`}
+            target="_blank"
+            rel="noreferrer"
+            title={repo.full_name}
+            className="group/link flex items-center gap-1 text-[15px] leading-tight font-extrabold tracking-tight"
+          >
+            <span className="truncate">{name}</span>
+            <ArrowUpRight
+              className="size-3.5 shrink-0 text-muted opacity-0 transition-opacity group-hover/link:opacity-100"
+              aria-hidden="true"
+            />
+          </a>
+        </div>
+        <WatchSwitch on={repo.enabled} busy={busy} label={`Watch ${repo.full_name}`} onClick={onToggle} />
+      </div>
+
+      <p className="line-clamp-2 min-h-[2lh] text-xs leading-relaxed text-muted">
+        {repo.description || <span className="opacity-60">No description</span>}
+      </p>
+
+      <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] font-semibold text-muted">
+        {color && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="size-2 rounded-full" style={{ background: color }} aria-hidden="true" />
+            {repo.language}
+          </span>
+        )}
+        {repo.pushed_at && now > 0 && <span>Updated {timeAgo(repo.pushed_at, now)}</span>}
+        <span className="ml-auto flex items-center gap-1.5">
+          {repo.private && (
+            <span className="chip border border-line bg-inner">
+              <Lock className="size-3" aria-hidden="true" /> Private
+            </span>
+          )}
+          {repo.archived && <span className="chip border border-line bg-inner">Archived</span>}
+          {openIncidents > 0 && <span className="chip bg-coral/14 text-coral">{openIncidents} open</span>}
+          {repo.enabled && (
+            <span className="chip bg-teal/15 text-teal">
+              <span className="size-1.5 animate-pulse rounded-full bg-teal" aria-hidden="true" /> Watching
+            </span>
+          )}
+        </span>
+      </div>
+    </li>
+  );
+}
+
+export function RepositoryManager() {
+  const [github, setGithub] = useState<GitHubRepo[] | null>(null);
+  const [connected, setConnected] = useState<Repository[]>([]);
+  const [githubError, setGithubError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [now, setNow] = useState(0);
+  const [limit, setLimit] = useState(PAGE);
+
+  const load = useCallback(() => {
+    api
+      .githubRepos()
+      .then((r) => {
+        setGithub(r);
+        setGithubError(null);
+        setNow(Date.now());
+      })
+      .catch((e: Error) => {
+        setGithub([]);
+        setGithubError(e.message);
+      });
+    api
+      .repos()
+      .then(setConnected)
+      .catch((e: Error) => setError(e.message));
+  }, []);
+  useEffect(load, [load]);
+
+  // Connected repos the token can't list (e.g. added by URL from another account) still show up.
+  const rows = useMemo(() => {
+    const listed = github ?? [];
+    const names = new Set(listed.map((r) => r.full_name.toLowerCase()));
+    const extra: GitHubRepo[] = connected
+      .filter((c) => !names.has(c.full_name.toLowerCase()))
+      .map((c) => ({
+        full_name: c.full_name,
+        description: null,
+        private: false,
+        archived: false,
+        default_branch: c.default_branch,
+        language: null,
+        pushed_at: null,
+        html_url: `https://github.com/${c.full_name}`,
+        connected_id: c.id,
+        enabled: c.enabled,
+      }));
+    return [...extra, ...listed];
+  }, [github, connected]);
+
+  const openCounts = useMemo(() => new Map(connected.map((c) => [c.id, c.open_incidents])), [connected]);
+  const totalOpen = connected.reduce((n, c) => n + c.open_incidents, 0);
+  const q = query.toLowerCase().trim();
+  const matches = rows.filter(
+    (r) =>
+      (!q || `${r.full_name} ${r.description ?? ""} ${r.language ?? ""}`.toLowerCase().includes(q)) &&
+      (filter === "all" || (filter === "watched" ? r.enabled : !r.enabled)),
+  );
+  const watched = matches.filter((r) => r.enabled);
+  const others = matches.filter((r) => !r.enabled);
+  const watchingCount = rows.filter((r) => r.enabled).length;
+
+  const toggle = async (r: GitHubRepo) => {
+    setBusy(r.full_name);
+    setError(null);
     try {
-      await api.updateRepo(repo.id, { enabled: !repo.enabled });
+      if (r.connected_id) await api.updateRepo(r.connected_id, { enabled: !r.enabled });
+      else await api.connectRepo(r.full_name);
       load();
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setBusy(null);
     }
   };
 
-  return (
-    <div className="flex flex-col gap-4">
-      <form onSubmit={connect} className="flex flex-col gap-2 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-        <label htmlFor="repo" className="text-sm font-medium">
-          Connect a GitHub repository
-        </label>
-        <div className="flex gap-2">
-          <input
-            id="repo"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            placeholder="owner/repo or https://github.com/owner/repo"
-            className="flex-1 rounded-md border border-slate-300 bg-transparent px-3 py-1.5 font-mono text-sm dark:border-slate-700"
-          />
-          <button
-            disabled={busy || !value}
-            className="rounded-md bg-slate-900 px-3 py-1.5 text-sm text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
-          >
-            {busy ? "Connecting…" : "Connect"}
-          </button>
-        </div>
-        <p className="text-xs text-slate-500">
-          Uses GITHUB_TOKEN (or the GitHub App) to read runs and logs. Connected repos are polled every few
-          minutes as a fallback; add a webhook for instant detection (see README).
-        </p>
-        {error && <p className="text-xs text-rose-600">{error}</p>}
-      </form>
+  const tiles = (list: GitHubRepo[]) => (
+    <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      {list.map((r) => (
+        <RepoTile
+          key={r.full_name}
+          repo={r}
+          now={now}
+          busy={busy === r.full_name}
+          openIncidents={r.connected_id ? (openCounts.get(r.connected_id) ?? 0) : 0}
+          onToggle={() => toggle(r)}
+        />
+      ))}
+    </ul>
+  );
 
-      {repos?.length === 0 && <p className="text-sm text-slate-500">No repositories connected yet.</p>}
-      {repos && repos.length > 0 && (
-        <table className="w-full overflow-hidden rounded-xl border border-slate-200 text-sm dark:border-slate-800">
-          <thead className="bg-slate-50 text-left text-xs text-slate-500 dark:bg-slate-900">
-            <tr>
-              <th className="px-4 py-2 font-medium">Repository</th>
-              <th className="px-4 py-2 font-medium">Default branch</th>
-              <th className="px-4 py-2 font-medium">Open incidents</th>
-              <th className="px-4 py-2 font-medium">Access</th>
-              <th className="px-4 py-2 font-medium">Watching</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-            {repos.map((r) => (
-              <tr key={r.id}>
-                <td className="px-4 py-2">
-                  <a href={`https://github.com/${r.full_name}`} target="_blank" rel="noreferrer" className="font-mono hover:underline">
-                    {r.full_name}
-                  </a>
-                </td>
-                <td className="px-4 py-2 font-mono text-xs">{r.default_branch}</td>
-                <td className="px-4 py-2">{r.open_incidents}</td>
-                <td className="px-4 py-2 text-xs text-slate-500">{r.installation_id ? "GitHub App" : "Token"}</td>
-                <td className="px-4 py-2">
-                  <button
-                    onClick={() => toggle(r)}
-                    role="switch"
-                    aria-checked={r.enabled}
-                    aria-label={`Watch ${r.full_name}`}
-                    className={`relative h-5 w-9 rounded-full transition-colors ${r.enabled ? "bg-emerald-500" : "bg-slate-300 dark:bg-slate-700"}`}
-                  >
-                    <span
-                      className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${r.enabled ? "left-4.5" : "left-0.5"}`}
-                    />
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
+        <div className="grid grid-cols-3 gap-3 lg:grid-cols-1 lg:grid-rows-3">
+          <Summary icon={Eye} label="Watching" value={github === null ? "–" : String(watchingCount)} accent />
+          <Summary icon={FolderGit2} label="On GitHub" value={github === null ? "–" : String(rows.length)} />
+          <Summary icon={Siren} label="Open incidents" value={String(totalOpen)} />
+        </div>
+        <PasteLink onDone={load} />
+      </div>
+
+      <div
+        data-enter
+        className="glass-rail sticky top-3 z-[5] flex flex-wrap items-center gap-3 rounded-full py-1.5 pr-1.5 pl-4"
+      >
+        <Search className="size-4 text-muted" aria-hidden="true" />
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setLimit(PAGE);
+          }}
+          placeholder="Search your repositories"
+          aria-label="Search repositories"
+          className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+        />
+        <div role="group" aria-label="Show" className="flex rounded-full border border-rim bg-inner p-[3px]">
+          {(["all", "watched", "unwatched"] as Filter[]).map((f) => (
+            <button
+              key={f}
+              type="button"
+              aria-pressed={filter === f}
+              onClick={() => {
+                setFilter(f);
+                setLimit(PAGE);
+              }}
+              className={`rounded-full px-3.5 py-1.5 text-[11px] font-extrabold capitalize transition-colors ${filter === f ? "bg-primary text-primary-ink shadow-sm" : "text-muted hover:text-ink"}`}
+            >
+              {f}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {githubError && (
+        <p className="card border-coral/40 p-4 text-sm text-coral">
+          {githubError}. Check GITHUB_TOKEN in .env; you can still paste a link above.
+        </p>
       )}
+      {error && <p className="text-sm font-semibold text-coral">{error}</p>}
+
+      {github === null && (
+        <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-hidden="true">
+          {Array.from({ length: 6 }, (_, i) => (
+            <li key={i} className="card h-[150px] animate-pulse opacity-60" />
+          ))}
+        </ul>
+      )}
+
+      {watched.length > 0 && (
+        <section data-enter className="flex flex-col gap-3">
+          <h2 className="eyebrow flex items-center gap-2">
+            <Activity className="size-3.5" aria-hidden="true" /> Watching · {watched.length}
+          </h2>
+          {tiles(watched)}
+        </section>
+      )}
+
+      {others.length > 0 && (
+        <section data-enter className="flex flex-col gap-3">
+          <h2 className="eyebrow flex items-center gap-2">
+            <FolderGit2 className="size-3.5" aria-hidden="true" /> Not watched · {others.length}
+          </h2>
+          {tiles(others.slice(0, limit))}
+          {others.length > limit && (
+            <button type="button" onClick={() => setLimit(limit + PAGE)} className="btn mx-auto mt-1 px-6">
+              Show {Math.min(PAGE, others.length - limit)} more
+            </button>
+          )}
+        </section>
+      )}
+
+      {github !== null && matches.length === 0 && (
+        <div className="card p-10 text-center text-sm text-muted">No repositories match “{query}”.</div>
+      )}
+
+      <p className="text-center text-[11px] text-muted">
+        Watched repositories are checked every few minutes. Add a webhook for instant detection (see the README).
+      </p>
     </div>
   );
 }

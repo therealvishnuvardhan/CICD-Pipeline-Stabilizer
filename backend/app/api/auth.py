@@ -2,7 +2,7 @@
 
 import secrets
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, status
@@ -42,12 +42,23 @@ def login(request: Request) -> RedirectResponse:
     return res
 
 
+def _back_to_login(message: str) -> RedirectResponse:
+    """Failed sign-in: return to the UI's login page with a readable reason instead of a JSON error."""
+    res = RedirectResponse(f"{get_settings().frontend_url.rstrip('/')}/login?error={quote(message)}")
+    res.delete_cookie(STATE_COOKIE)
+    return res
+
+
 @router.get("/callback", name="callback")
-def callback(request: Request, code: str, state: str) -> RedirectResponse:
+def callback(
+    request: Request, code: str | None = None, state: str | None = None, error: str | None = None
+) -> RedirectResponse:
     s = get_settings()
+    if error or not code:  # e.g. the user pressed Cancel on GitHub
+        return _back_to_login("Sign-in was cancelled.")
     saved = unsign(request.cookies.get(STATE_COOKIE))
     if not saved or saved.get("state") != state:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Sign-in expired or was tampered with; try again")
+        return _back_to_login("Sign-in expired. Please try again.")
     assert s.github_oauth_client_secret is not None
     token_res = httpx.post(
         "https://github.com/login/oauth/access_token",
@@ -61,7 +72,7 @@ def callback(request: Request, code: str, state: str) -> RedirectResponse:
     )
     access_token = token_res.json().get("access_token")
     if not access_token:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "GitHub did not return an access token")
+        return _back_to_login("GitHub did not complete the sign-in. Please try again.")
     user = httpx.get(
         "https://api.github.com/user", headers={"Authorization": f"Bearer {access_token}"}, timeout=20
     ).json()
@@ -69,7 +80,7 @@ def callback(request: Request, code: str, state: str) -> RedirectResponse:
     allowed = {u.lower() for u in s.allowed_github_users}
     if not login_name or login_name.lower() not in allowed:
         log.warning("auth.denied", login=login_name)
-        raise HTTPException(status.HTTP_403_FORBIDDEN, f"{login_name} is not in ALLOWED_GITHUB_USERS")
+        return _back_to_login(f"@{login_name} is not allowed to use this server. Ask an admin to add you.")
 
     res = RedirectResponse(s.frontend_url)
     res.set_cookie(

@@ -8,12 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.schemas import AnalyzeUrlRequest, RepositoryCreate, RepositoryOut, RepositoryUpdate
+from app.api.schemas import AnalyzeUrlRequest, GitHubRepoOut, RepositoryCreate, RepositoryOut, RepositoryUpdate
 from app.auth import current_actor
 from app.db.models import Incident, Repository
 from app.db.session import get_db
 from app.providers import get_provider
-from app.providers.github.client import GitHubError, parse_repo, parse_run_url
+from app.providers.github.client import GitHubClient, GitHubError, parse_repo, parse_run_url
 from app.services.ingest import CLOSED_STATUSES, upsert_repository
 
 router = APIRouter(prefix="/api", tags=["repositories"])
@@ -28,6 +28,27 @@ def get_run_enqueuer() -> RunEnqueuer:
         ingest_failed_run.delay(provider, owner, name, run_id, installation_id)
 
     return enqueue
+
+
+@router.get("/github/repos", response_model=list[GitHubRepoOut])
+def github_repos(db: Annotated[Session, Depends(get_db)]) -> list[GitHubRepoOut]:
+    """Repositories the configured GitHub token can see, marked if already connected."""
+    client = GitHubClient()
+    try:
+        available = client.list_accessible_repos()
+    except GitHubError as exc:
+        code = status.HTTP_503_SERVICE_UNAVAILABLE if exc.status in {401, 403} else status.HTTP_502_BAD_GATEWAY
+        raise HTTPException(code, f"Could not list repositories from GitHub: {exc}") from exc
+    finally:
+        client.close()
+    connected = {
+        r.full_name.lower(): r for r in db.scalars(select(Repository).where(Repository.provider == "github")).all()
+    }
+    out = []
+    for r in available:
+        repo = connected.get(r["full_name"].lower())
+        out.append(GitHubRepoOut(**r, connected_id=repo.id if repo else None, enabled=bool(repo and repo.enabled)))
+    return out
 
 
 def _out(db: Session, repo: Repository) -> RepositoryOut:

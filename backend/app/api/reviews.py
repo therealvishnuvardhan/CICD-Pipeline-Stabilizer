@@ -20,6 +20,7 @@ from app.llm import llm_configured
 from app.providers import get_provider
 from app.providers.base import RepoRef
 from app.providers.github.client import GitHubError
+from app.tracing import tracing_enabled
 
 router = APIRouter(prefix="/api", tags=["review"])
 
@@ -218,4 +219,5 @@ def current_settings() -> dict[str, Any]:
         },
         "sign_in": {"enabled": auth_enabled(), "allowed_users": len(s.allowed_github_users)},
         "notifications": {"configured": bool(s.notify_webhook_url and s.notify_webhook_url.get_secret_value())},
+        "tracing": {"langsmith": tracing_enabled(), "project": s.langsmith_project},
     }

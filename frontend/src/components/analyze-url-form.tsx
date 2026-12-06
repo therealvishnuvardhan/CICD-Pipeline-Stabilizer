@@ -23,26 +23,23 @@ export function AnalyzeUrlForm() {
   };
 
   return (
-    <form onSubmit={submit} className="flex flex-col gap-2 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-      <label htmlFor="run-url" className="text-sm font-medium">
+    <form data-enter onSubmit={submit} className="card flex flex-col gap-2.5 p-5">
+      <label htmlFor="run-url" className="px-1 text-sm font-extrabold tracking-tight">
         Analyse a failed run by URL
       </label>
-      <div className="flex gap-2">
+      <div className="pill-field">
         <input
           id="run-url"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           placeholder="https://github.com/owner/repo/actions/runs/123456789"
-          className="flex-1 rounded-md border border-slate-300 bg-transparent px-3 py-1.5 font-mono text-sm dark:border-slate-700"
+          className="font-mono"
         />
-        <button
-          disabled={busy || !url}
-          className="rounded-md bg-slate-900 px-3 py-1.5 text-sm text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
-        >
+        <button disabled={busy || !url} className="btn btn-primary min-h-[34px]">
           {busy ? "Queuing…" : "Analyse"}
         </button>
       </div>
-      {message && <p className={`text-xs ${message.ok ? "text-emerald-600" : "text-rose-600"}`}>{message.text}</p>}
+      {message && <p className={`text-xs ${message.ok ? "text-teal" : "text-coral"}`}>{message.text}</p>}
     </form>
   );
 }

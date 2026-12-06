@@ -100,7 +100,7 @@ def open_pull_request(
         raise PRConflictError("Refusing to target another stabilizer branch.")
     base_sha = provider.get_branch_head(repo, base_branch)
 
-    conflicts = []
+    conflicts, applied = [], []
     for f in files:
         try:
             current: str | None = provider.read_file(repo, f["path"], base_sha)
@@ -108,8 +108,12 @@ def open_pull_request(
             if exc.status != 404:
                 raise
             current = None
-        if current != f["original"]:
+        if current == f["updated"]:
+            applied.append(f["path"])
+        elif current != f["original"]:
             conflicts.append(f["path"])
+    if len(applied) == len(files):
+        raise PRConflictError(f"{base_branch} already contains this fix; there is nothing to commit.")
     if conflicts:
         raise PRConflictError(
             f"{base_branch} has changed {', '.join(conflicts)} since the failure was analysed. "

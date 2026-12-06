@@ -13,7 +13,8 @@ export function SystemStatus() {
   useEffect(() => {
     const controller = new AbortController();
     const load = () =>
-      api.ready(controller.signal)
+      api
+        .ready(controller.signal)
         .then((data) => setState({ kind: "ok", data }))
         .catch((err: unknown) => {
           if (!(err instanceof DOMException && err.name === "AbortError")) setState({ kind: "unreachable" });
@@ -33,19 +34,24 @@ export function SystemStatus() {
   };
 
   return (
-    <section className="rounded-xl border border-slate-200 p-5 dark:border-slate-800">
-      <h2 className="text-sm font-semibold">System status</h2>
-      <p className="mt-1 text-xs text-slate-500">Backend: {API_URL}</p>
-      <ul className="mt-4 grid gap-2 sm:grid-cols-3">
+    <section data-enter className="card glass-hover p-5">
+      <h2 className="text-sm font-extrabold tracking-tight">System status</h2>
+      <p className="mt-1 text-xs text-muted">Backend: {API_URL}</p>
+      <ul className="mt-3 flex flex-col gap-2">
         {SERVICES.map((s) => {
           const status = statusOf(s);
-          const color =
-            status === "ok" ? "bg-emerald-500" : status === "checking" ? "bg-slate-400" : "bg-rose-500";
+          const color = status === "ok" ? "bg-teal" : status === "checking" ? "bg-muted" : "bg-coral";
           return (
-            <li key={s} className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-sm dark:bg-slate-900">
-              <span className={`h-2 w-2 rounded-full ${color}`} aria-hidden />
+            <li
+              key={s}
+              className="flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-inner px-3.5 text-sm"
+            >
+              <span
+                className={`size-2 rounded-full ${color} ${status === "ok" ? "shadow-[0_0_0_3px_color-mix(in_srgb,var(--teal)_20%,transparent)]" : ""}`}
+                aria-hidden
+              />
               <span className="capitalize">{s}</span>
-              <span className="ml-auto text-xs text-slate-500">{status}</span>
+              <span className="ml-auto text-xs text-muted">{status}</span>
             </li>
           );
         })}
