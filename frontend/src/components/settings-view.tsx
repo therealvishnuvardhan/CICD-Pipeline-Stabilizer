@@ -1,6 +1,6 @@
 "use client";
 
-import { Bell, Bot, Info, ShieldCheck } from "lucide-react";
+import { Bell, Bot, FlaskConical, Info, ShieldCheck } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { GitHubMark } from "@/components/ui/app-shell";
 import { api, type SettingsView as View } from "@/lib/api";
@@ -147,6 +147,41 @@ export function SettingsView() {
           <Row label="Attempts to produce a clean patch">{s.patch_policy.max_attempts}</Row>
           <Row label="Repository reads per analysis">≤ {s.patch_policy.max_tool_calls}</Row>
         </Panel>
+
+        {s.validation && (
+          <Panel
+            icon={<FlaskConical className="size-4" aria-hidden="true" />}
+            title="Patch validation"
+            description="Every patch is re-run before review; a failed run is fed back to the agent"
+          >
+            <Row label="Mode">
+              {s.validation.mode === "sandbox" ? (
+                <Status tone="ok">Docker sandbox</Status>
+              ) : s.validation.mode === "ci" ? (
+                <Status tone="ok">Real CI on a temporary branch</Status>
+              ) : (
+                <Status tone="off">Off (VALIDATION_MODE=off)</Status>
+              )}
+            </Row>
+            {s.validation.mode === "sandbox" && (
+              <>
+                <Row label="Docker">
+                  {s.validation.sandbox_available === null ? (
+                    <Status tone="off">Not checked yet</Status>
+                  ) : s.validation.sandbox_available ? (
+                    <Status tone="ok">Reachable from the worker</Status>
+                  ) : (
+                    <Status tone="warn">Unreachable: patches are not validated</Status>
+                  )}
+                </Row>
+                <Row label="Limits">
+                  {s.validation.cpus} CPU · {s.validation.memory} · {Math.round(s.validation.timeout_seconds / 60)} min
+                </Row>
+                <Row label="Network">{s.validation.network ? "On (for dependency installs)" : "Off"}</Row>
+              </>
+            )}
+          </Panel>
+        )}
 
         <Panel
           icon={<Bell className="size-4" aria-hidden="true" />}

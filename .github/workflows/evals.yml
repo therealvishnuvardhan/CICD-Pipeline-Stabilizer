@@ -1,0 +1,55 @@
+name: Evals
+
+# Runs the agent against real breakages of the sample repos whenever the prompts, the agent or the
+# sandbox change, and reports how many patches make the failing CI step pass again (target: 70%).
+# Needs the GEMINI_API_KEY repository secret. Uses free-tier quota: about 6 LLM calls per case.
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Number of cases (empty = all)"
+        required: false
+  pull_request:
+    paths:
+      - backend/app/agent/**
+      - backend/app/llm/**
+      - backend/app/sandbox/**
+      - backend/evals/**
+      - sample-repos/**
+
+concurrency:
+  group: evals-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - name: Check every case breaks CI
+        run: uv run python -m scripts.run_evals --reproduce-only
+      - name: Run evals
+        if: ${{ env.GEMINI_API_KEY != '' }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LIMIT: ${{ inputs.limit || (github.event_name == 'pull_request' && '15' || '') }}
+        run: |
+          uv run python -m scripts.run_evals ${LIMIT:+--limit $LIMIT} --report report.md --json results.json
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: |
+            backend/report.md
+            backend/results.json
+          if-no-files-found: ignore
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

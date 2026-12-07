@@ -18,11 +18,13 @@ from app.agent.prompts import PROMPT_VERSION
 from app.agent.tools import RepoTools
 from app.config import get_settings
 from app.db.models import AuditLog, FailureEvent, Incident, IncidentStatus, PatchProposal, PatchStatus, PullRequest
+from app.errors import describe_failure
 from app.events import publish
 from app.llm.runtime import AgentLLM
 from app.log import get_logger
 from app.notify import notify
 from app.providers.base import Provider, RepoRef
+from app.sandbox import make_validator, patch_confidence
 from app.services.pull_requests import branch_name, open_pull_request, pr_body, pr_title
 from app.tracing import run_config
 from app.triage import excerpt_to_text
@@ -167,7 +169,15 @@ def run_analysis(
                     base_ref = green.commit_sha
 
         tools = RepoTools(provider=provider, repo=ref, ref=run.commit_sha, log_path=log_path, base_ref=base_ref)
-        graph = build_graph(AgentDeps(llm=llm, tools=tools, report=progress, open_pr=_pr_opener(provider, ref)))
+        graph = build_graph(
+            AgentDeps(
+                llm=llm,
+                tools=tools,
+                report=progress,
+                open_pr=_pr_opener(provider, ref),
+                validate=make_validator(provider, ref),
+            )
+        )
         config = run_config(thread_id, str(incident_id), ref.full_name, "analyze")
         with _saver(saver) as cp:
             compiled = graph.compile(checkpointer=cp)
@@ -198,7 +208,15 @@ def resume_analysis(
         log_path = incident.failures[0].log_path if incident.failures else None
     progress = _Progress(sessions, incident_id, steps)
     tools = RepoTools(provider=provider, repo=ref, ref="", log_path=log_path)
-    graph = build_graph(AgentDeps(llm=llm, tools=tools, report=progress, open_pr=_pr_opener(provider, ref)))
+    graph = build_graph(
+        AgentDeps(
+            llm=llm,
+            tools=tools,
+            report=progress,
+            open_pr=_pr_opener(provider, ref),
+            validate=make_validator(provider, ref),
+        )
+    )
     config = run_config(thread_id, str(incident_id), ref.full_name, f"review.{review.get('decision')}")
 
     try:
@@ -231,18 +249,25 @@ def _fail(
     exc: Exception,
     review: dict[str, Any] | None = None,
 ) -> Incident:
-    log.exception("analysis.failed", incident_id=str(incident_id))
-    message = f"{type(exc).__name__}: {exc}"[:800]
+    code, message = describe_failure(exc)
+    log.exception("analysis.failed", incident_id=str(incident_id), reason=code)
     with sessions() as s:
         inc = s.get(Incident, incident_id)
         assert inc is not None
         if review and review.get("decision") == "approve":
             # The diagnosis and patch are still valid; only opening the PR failed. Let the reviewer retry.
             inc.status = IncidentStatus.AWAITING_REVIEW
-            inc.analysis = {**(inc.analysis or {}), "steps": steps, "pr_error": message}
+            inc.analysis = {**(inc.analysis or {}), "steps": steps, "pr_error": message, "error_code": code}
         else:
             inc.status = IncidentStatus.FAILED
-            inc.analysis = {**(inc.analysis or {}), "steps": steps, "error": message}
+            inc.analysis = {
+                **(inc.analysis or {}),
+                "steps": steps,
+                "error": message,
+                "error_code": code,
+                "awaiting_review": False,
+                "finished_at": _now(),
+            }
         s.commit()
         s.refresh(inc)
     publish("incident.updated", incident_id=incident_id)
@@ -326,6 +351,8 @@ def _persist(
         else:
             incident.status = IncidentStatus.AWAITING_REVIEW
             if patch:  # every run or regeneration is a new version, tied to the thread that can open its PR
+                validation = patch.get("validation") or {}
+                validation_status = validation.get("status") or "applies"
                 if latest is not None and latest.status == PatchStatus.PROPOSED:
                     latest.status = PatchStatus.SUPERSEDED
                 session.add(
@@ -339,19 +366,26 @@ def _persist(
                             "notes": patch["notes"],
                             "fix_strategy": detail.get("fix_strategy"),
                             "feedback": final.get("feedback"),
+                            "validation": validation or None,
+                            "confidence": patch_confidence(c["confidence"], validation.get("status")),
                         },
                         risk_level=patch["risk_level"],
                         files_changed=patch["files_changed"],
                         files=patch["files"],
                         status=PatchStatus.PROPOSED,
-                        validation_status="applies",  # sandbox verification arrives in Phase 4
+                        validation_status=validation_status,
+                        validation_output=(
+                            "\n".join(filter(None, [validation.get("summary"), validation.get("output")])) or None
+                        ),
                         model=", ".join(models),
                         prompt_version=PROMPT_VERSION,
                         tokens_used=llm.tokens_used,
                     )
                 )
+                verdict = {"verified": "verified", "failed": "NOT passing"}.get(validation_status, "unverified")
                 notification = (
-                    f"Patch ready for review ({c['category']}) in {incident.repository.full_name}: {incident.summary}",
+                    f"Patch ready for review ({c['category']}, {verdict}) in "
+                    f"{incident.repository.full_name}: {incident.summary}",
                     f"/incidents/{incident_id}",
                 )
             session.add(

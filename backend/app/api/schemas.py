@@ -35,6 +35,8 @@ class GitHubRepoOut(BaseModel):
     html_url: str | None
     connected_id: uuid.UUID | None = None  # set when this repository is already connected
     enabled: bool = False
+    # GitHub Actions workflow files; None when they could not be read (e.g. no Actions permission)
+    workflows: list[str] | None = None
 
 
 class RepositoryCreate(BaseModel):

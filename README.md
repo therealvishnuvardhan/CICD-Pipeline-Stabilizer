@@ -5,7 +5,7 @@ after you approve it in the UI — commits it to a branch and opens a pull reque
 
 Full plan: [docs/CICD_Pipeline_Stabilizer_Plan.pdf](docs/CICD_Pipeline_Stabilizer_Plan.pdf)
 
-**Status: Phase 3 done (MVP).**
+**Status: Phase 4 done (validation & reliability).**
 
 | Phase | What works |
 |---|---|
@@ -13,7 +13,8 @@ Full plan: [docs/CICD_Pipeline_Stabilizer_Plan.pdf](docs/CICD_Pipeline_Stabilize
 | 1 Detection & triage | Failed runs are fetched from GitHub (webhook, polling fallback, or "analyse by URL"); logs are cleaned, **secrets redacted**, the failing step and error lines extracted; repeat failures are grouped into one incident; live UI for incidents and repositories |
 | 2 Agent | A LangGraph agent on Gemini classifies the failure, reads the repository with tools, writes a minimal patch and checks that it applies (retrying with the error if not). Infra/flaky failures get a recommendation instead of a patch. Eval set + runner |
 | 3 Review & PR | The agent pauses for review. Approve (optionally after editing the patch in a side-by-side editor), request changes with feedback, or reject. Approval creates a `stabilizer/fix-…` branch with one commit and opens a labelled PR; its CI result and merge are tracked, and a merge resolves the incident. Optional GitHub sign-in, audit trail, Slack/Discord notifications |
-| 4 Next | Sandbox validation (run the tests against the patch before review), more evals |
+| 4 Validation & reliability | Every patch is re-run before review, in a resource-limited Docker sandbox built from the workflow (or on a temporary branch in real CI); failing output is fed back to the agent for up to 3 attempts. Verdict, run output and a combined confidence score in the UI. Retries for Gemini and GitHub, readable failure reasons, time limits and stuck-run recovery. 59-case eval suite run in CI |
+| 5 Next | Learning from past fixes, flaky-test detection, metrics dashboard, per-repo settings |
 
 ## Stack
 
@@ -114,6 +115,31 @@ On the incident page:
 
 The PR panel then shows its CI checks and whether it was merged; a merge resolves the incident.
 
+### Patch validation
+Before a patch reaches you, the worker checks that it actually fixes the failure (`VALIDATION_MODE`):
+
+- **`sandbox`** (default): downloads the repository at the failing commit, applies the patch and runs
+  the failing job's `run:` steps, up to the step that failed, in a throwaway Docker container. The
+  image comes from the job's setup actions (`setup-python`, `setup-node`, `setup-java`, `setup-go`),
+  its `container:`, or the repository files. Steps that use secrets are skipped; Windows/macOS jobs
+  and reusable workflows can't be reproduced and are marked *not validated*.
+- **`ci`**: pushes the patch to a temporary `stabilizer/validate-*` branch, waits for your real CI and
+  deletes the branch. Slower, but runs exactly what GitHub runs. Those runs never become incidents.
+- **`off`**: only checks that the patch applies.
+
+If validation fails, the failing step's output goes back to the agent, which tries again (up to 3
+attempts). The incident page shows the verdict (**Verified**, **Still failing**, **Not validated**),
+the run output, and a confidence score that combines the model's confidence with the result.
+
+**Sandbox security.** Containers run with all capabilities dropped, `no-new-privileges`, CPU, memory,
+process and time limits, and the code is copied in (no host mounts). The worker reaches Docker
+through `/var/run/docker.sock`, which is root-equivalent on the host: run the stabilizer on a machine
+or VM you're happy to dedicate to it, or use `VALIDATION_MODE=ci` and remove the socket mount.
+
+Failures are recorded with a reason: Gemini quota or outages (retried with backoff first), GitHub
+errors and rate limits, timeouts (`ANALYSIS_TIME_LIMIT_SECONDS`) and interrupted workers. An
+analysis stuck for longer than the limit is marked failed automatically.
+
 ### Sign-in (for a shared server)
 By default the UI is open and actions are recorded as `LOCAL_ACTOR`, which is fine on your own machine.
 To require GitHub sign-in, create an OAuth app (**GitHub → Settings → Developer settings → OAuth Apps**,
@@ -134,13 +160,21 @@ repository; an analysis and its later review steps share one LangSmith thread. T
 redacted log excerpts and the code the agent read, so leave tracing off for code you can't share.
 
 ### 8. Measure the agent (evals)
+59 real breakages of the two sample repos: code bugs, wrong tests, lint, dependencies and pipeline
+config. For each one the sandbox runs the broken repo's CI to produce the genuine failing log; the
+agent analyses it and its patch is validated by running CI again. Run inside the worker (it has
+Docker and the sample repos):
 ```bash
-cd backend
-uv run python -m scripts.run_evals            # 11 real breakages of the sample repos
-uv run python -m scripts.run_evals --case impossible_pin
+docker compose exec worker python -m scripts.run_evals --reproduce-only   # every case breaks CI (no LLM)
+docker compose exec worker python -m scripts.run_evals --limit 12         # quick subset
+docker compose exec worker python -m scripts.run_evals --report report.md       # lands in backend/
+docker compose exec worker python -m scripts.run_evals --case py_mean_off_by_one
 ```
-It reports classification accuracy, how many patches apply, and token use. It runs against in-memory
-copies of the sample repos, so nothing touches GitHub. Expect a few minutes on the free tier.
+The report gives classification accuracy and the share of patches that make the failing step pass
+in the sandbox (target: 70%). Nothing touches GitHub or your database. The free tier allows only a
+limited number of requests a day (as few as 20 per model on some keys: about 3 cases),
+so run subsets, spread a full run over several days, or use a paid key. A run stops when the quota is gone. The **Evals** workflow runs the
+suite on pull requests that change the agent, prompts or sandbox (add a `GEMINI_API_KEY` secret).
 
 ### API
 | Endpoint | Purpose |

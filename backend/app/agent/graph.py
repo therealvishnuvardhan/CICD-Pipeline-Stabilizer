@@ -1,12 +1,15 @@
 """The diagnosis-and-patch agent as a LangGraph state graph.
 
     START -> classify -> (infra / flaky / no code change) -> recommend -----------------------------> END
-                      -> investigate (tool loop) -> generate_patch <-> check_patch (retries)
-                                                         ^                  |
-                                         regenerate      |                  v
-                                         (feedback)  human_review  (interrupt: waits for the UI)
+                      -> investigate (tool loop) -> generate_patch <-> check_patch <-> validate_patch
+                                                         ^          (does it apply?)  (does CI pass now?)
+                                         regenerate      |                  |
+                                         (feedback)  human_review  <--------+  (interrupt: waits for the UI)
                                                          |  approve -> create_pr -> END
                                                          |  reject  -> END
+
+generate_patch is retried (agent_max_patch_attempts in total) when the patch does not apply or when the
+re-run failing step still fails; the new error is fed back to the model each time.
 
 The graph pauses at human_review with its state checkpointed in Postgres; an API call resumes it
 with the reviewer's decision, possibly days later and in another worker process.
@@ -26,6 +29,7 @@ from app.agent.schemas import Classification, Diagnosis, PatchPlan, Recommendati
 from app.agent.tools import RepoTools
 from app.config import get_settings
 from app.llm.runtime import AgentLLM
+from app.sandbox import Validator
 
 Reporter = Callable[[str, str], None]  # (node, message) -> None
 # (state, files [{path, original, updated}], risk) -> {number, url, branch, base_branch, head_sha}
@@ -71,6 +75,7 @@ class AgentDeps:
     tools: RepoTools
     report: Reporter
     open_pr: PROpener | None = None
+    validate: Validator | None = None  # Phase 4: sandbox / CI validation; None = only check the patch applies
 
 
 def _messages(prompt: str) -> list[BaseMessage]:
@@ -136,7 +141,10 @@ def build_graph(deps: AgentDeps) -> Any:
             for call in reply.tool_calls:
                 calls += 1
                 tool = lc_tools.get(call["name"])
-                output = tool.invoke(call["args"]) if tool else f"Unknown tool {call['name']}"
+                try:
+                    output = tool.invoke(call["args"]) if tool else f"Unknown tool {call['name']}"
+                except Exception as exc:  # a broken tool call is information for the model, not a crash
+                    output = f"Tool error: {type(exc).__name__}: {exc}"
                 report("investigate", f"{call['name']}({', '.join(f'{v}' for v in call['args'].values())})")
                 messages.append(ToolMessage(content=str(output), tool_call_id=call["id"] or call["name"]))
         messages.append(HumanMessage(prompts.DIAGNOSE))
@@ -170,9 +178,19 @@ def build_graph(deps: AgentDeps) -> Any:
         if state.get("feedback"):
             previous = (state.get("patch") or {}).get("diff") or "(no patch could be applied)"
             messages.append(HumanMessage(prompts.PATCH_FEEDBACK.format(diff=previous, feedback=state["feedback"])))
+        validation = (state.get("patch") or {}).get("validation") or {}
         if state.get("patch_error") and state.get("plan"):
             messages.append(AIMessage(content=PatchPlan.model_validate(state["plan"]).model_dump_json()))
             messages.append(HumanMessage(prompts.PATCH_RETRY.format(error=state["patch_error"])))
+        elif validation.get("status") == "failed" and state.get("plan"):
+            messages.append(AIMessage(content=PatchPlan.model_validate(state["plan"]).model_dump_json()))
+            messages.append(
+                HumanMessage(
+                    prompts.PATCH_VALIDATION_RETRY.format(
+                        summary=validation.get("summary", ""), output=validation.get("output") or "(no output)"
+                    )
+                )
+            )
         plan = llm.structured(PatchPlan, messages, tier="smart")
         return {"plan": plan.model_dump(), "attempts": attempts, "patch_error": None}
 
@@ -184,7 +202,8 @@ def build_graph(deps: AgentDeps) -> Any:
             result = apply_edits(plan, originals, settings.patch_max_files, settings.patch_max_changed_lines)
         except PatchError as exc:
             report("check_patch", f"Patch does not apply: {exc}")
-            return {"patch_error": str(exc), "patch": None}
+            # Keep an earlier patch that applied (but failed validation): better than nothing for review.
+            return {"patch_error": str(exc), "patch": state.get("patch")}
         report(
             "check_patch", f"Patch applies cleanly: {len(result.files_changed)} file(s), {result.changed_lines} lines"
         )
@@ -201,8 +220,22 @@ def build_graph(deps: AgentDeps) -> Any:
             "patch_error": None,
         }
 
-    def after_check(state: AgentState) -> Literal["generate_patch", "human_review"]:
-        if state.get("patch_error") and state.get("attempts", 0) < settings.agent_max_patch_attempts:
+    def after_check(state: AgentState) -> Literal["generate_patch", "validate_patch", "human_review"]:
+        if state.get("patch_error"):
+            return "generate_patch" if state.get("attempts", 0) < settings.agent_max_patch_attempts else "human_review"
+        return "validate_patch" if deps.validate and state.get("patch") else "human_review"
+
+    def validate_patch(state: AgentState) -> AgentState:
+        assert deps.validate is not None
+        patch = dict(state["patch"] or {})
+        report("validate_patch", "Re-running the failing CI step with the patch applied")
+        result = deps.validate(dict(state), patch["files"])
+        report("validate_patch", result.summary)
+        return {"patch": {**patch, "validation": result.as_dict()}}
+
+    def after_validate(state: AgentState) -> Literal["generate_patch", "human_review"]:
+        status = ((state.get("patch") or {}).get("validation") or {}).get("status")
+        if status == "failed" and state.get("attempts", 0) < settings.agent_max_patch_attempts:
             return "generate_patch"
         return "human_review"
 
@@ -249,6 +282,7 @@ def build_graph(deps: AgentDeps) -> Any:
     g.add_node("investigate", investigate)
     g.add_node("generate_patch", generate_patch)
     g.add_node("check_patch", check_patch)
+    g.add_node("validate_patch", validate_patch)
     g.add_node("human_review", human_review)
     g.add_node("create_pr", create_pr)
     g.add_edge(START, "classify")
@@ -256,7 +290,8 @@ def build_graph(deps: AgentDeps) -> Any:
     g.add_edge("recommend", END)
     g.add_edge("investigate", "generate_patch")
     g.add_edge("generate_patch", "check_patch")
-    g.add_conditional_edges("check_patch", after_check, ["generate_patch", "human_review"])
+    g.add_conditional_edges("check_patch", after_check, ["generate_patch", "validate_patch", "human_review"])
+    g.add_conditional_edges("validate_patch", after_validate, ["generate_patch", "human_review"])
     g.add_conditional_edges("human_review", after_review, ["create_pr", "generate_patch", END])
     g.add_edge("create_pr", END)
     return g

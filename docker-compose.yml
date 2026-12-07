@@ -58,6 +58,15 @@ services:
   worker:
     <<: *backend
     command: celery -A workers.celery_app worker --loglevel=INFO --concurrency=2
+    # Patch validation starts sandbox containers through the host's Docker. Access to this socket is
+    # root-equivalent on the host, so only the worker gets it, and it runs as root to open it.
+    # Set VALIDATION_MODE=ci or off (and remove these two lines) if you don't want that.
+    user: "0"
+    volumes:
+      - ./backend:/app
+      - ./sample-repos:/sample-repos:ro  # for the eval suite (python -m scripts.run_evals)
+      - appdata:/data
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       migrate:
         condition: service_completed_successfully

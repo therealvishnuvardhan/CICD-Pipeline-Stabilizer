@@ -7,8 +7,9 @@ from typing import Any
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db.models import Incident, PipelineRun, PullRequest, Repository, WebhookDelivery
+from app.db.models import Incident, IncidentStatus, PipelineRun, PullRequest, Repository, WebhookDelivery
 from app.db.session import get_sessionmaker
+from app.events import publish
 from app.llm import llm_configured
 from app.log import get_logger
 from app.providers import get_provider
@@ -20,6 +21,7 @@ from app.services.pull_requests import is_fix_branch
 from workers.celery_app import celery_app
 
 log = get_logger(__name__)
+_LIMIT = get_settings().analysis_time_limit_seconds
 
 
 def summarize_workflow_failure(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -175,7 +177,14 @@ def poll_failed_runs() -> int:
     return queued
 
 
-@celery_app.task(name="incidents.analyze", bind=True, max_retries=2, default_retry_delay=60)
+@celery_app.task(
+    name="incidents.analyze",
+    bind=True,
+    max_retries=2,
+    default_retry_delay=60,
+    soft_time_limit=_LIMIT,
+    time_limit=_LIMIT + 120,
+)
 def analyze_incident(self: Any, incident_id: str) -> dict[str, Any]:
     from app.llm.runtime import LangChainRuntime
     from app.services.analysis import run_analysis
@@ -195,7 +204,7 @@ def analyze_incident(self: Any, incident_id: str) -> dict[str, Any]:
         client.close()
 
 
-@celery_app.task(name="incidents.resume", bind=True, max_retries=0)
+@celery_app.task(name="incidents.resume", bind=True, max_retries=0, soft_time_limit=_LIMIT, time_limit=_LIMIT + 120)
 def resume_incident(self: Any, incident_id: str, review: dict[str, Any]) -> dict[str, Any]:
     """Continue a paused analysis with the reviewer's decision (approve -> PR, regenerate -> new patch)."""
     from app.llm.runtime import LangChainRuntime
@@ -242,6 +251,45 @@ def refresh_open_pull_requests() -> int:
     """Fallback for missed webhooks: sync CI status and merge state of every open fix PR."""
     with get_sessionmaker()() as session:
         return _refresh(open_pull_requests(session), session)
+
+
+@celery_app.task(name="incidents.reap_stuck")
+def reap_stuck_incidents() -> int:
+    """Incidents left 'analyzing' / 'approved' by a crashed or restarted worker get a clear final state."""
+    cutoff = datetime.now(UTC) - timedelta(seconds=_LIMIT + 300)
+    reaped = 0
+    with get_sessionmaker()() as session:
+        stuck = session.scalars(
+            select(Incident).where(
+                Incident.status.in_([IncidentStatus.ANALYZING, IncidentStatus.APPROVED]), Incident.updated_at < cutoff
+            )
+        ).all()
+        for inc in stuck:
+            reason = "The analysis was interrupted (the worker stopped or it ran past the time limit). Try again."
+            if inc.status == IncidentStatus.APPROVED:  # the patch is still there; only opening the PR stopped
+                inc.status = IncidentStatus.AWAITING_REVIEW
+                inc.analysis = {**(inc.analysis or {}), "pr_error": reason}
+            else:
+                inc.status = IncidentStatus.FAILED
+                inc.analysis = {**(inc.analysis or {}), "error": reason, "error_code": "interrupted"}
+            reaped += 1
+        session.commit()
+    for inc in stuck:
+        publish("incident.updated", incident_id=inc.id)
+    if reaped:
+        log.warning("incidents.reaped", count=reaped)
+    return reaped
+
+
+@celery_app.task(name="system.sandbox_status")
+def sandbox_status() -> bool:
+    """Record whether this worker can reach Docker, for the Settings page (the API has no Docker access)."""
+    from app.sandbox.runner import DockerSandbox
+    from app.sandbox.status import record_sandbox_status
+
+    available = get_settings().validation_mode != "sandbox" or DockerSandbox().available()
+    record_sandbox_status(available)
+    return available
 
 
 @celery_app.task(name="system.ping")

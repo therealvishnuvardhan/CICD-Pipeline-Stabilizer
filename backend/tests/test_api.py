@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.providers.base import RepoRef
+from app.providers.github.client import GitHubError
 from app.services.ingest import ingest_run
 from tests.fakes import FakeProvider
 from tests.fixtures.github_logs import CASES
@@ -84,19 +85,28 @@ def test_github_repos_marks_connected_ones(client: TestClient, monkeypatch: pyte
             return [
                 {"full_name": f"octo/{n}", "description": None, "private": n == "secret", "archived": False,
                  "default_branch": "main", "language": "Python", "pushed_at": None, "html_url": None}
-                for n in ("app", "secret")
+                for n in ("app", "secret", "notes", "locked")
             ]  # fmt: skip
+
+        def list_workflows(self, full_name: str) -> list[str]:
+            if full_name == "octo/locked":
+                raise GitHubError(403, "forbidden")
+            return [] if full_name == "octo/notes" else [".github/workflows/ci.yml"]
 
         def close(self) -> None:
             pass
 
     monkeypatch.setattr(app.api.repos, "GitHubClient", FakeClient)
+    app.api.repos._WORKFLOW_CACHE.clear()
     monkeypatch.setattr(app.api.repos, "get_provider", lambda *_: FakeProviderForConnect())
     assert client.post("/api/repos", json={"repo": "Octo/App"}).status_code == 201
 
     repos = {r["full_name"]: r for r in client.get("/api/github/repos").json()}
     assert repos["octo/app"]["connected_id"] is not None and repos["octo/app"]["enabled"] is True
     assert repos["octo/secret"]["connected_id"] is None and repos["octo/secret"]["private"] is True
+    assert repos["octo/app"]["workflows"] == [".github/workflows/ci.yml"]
+    assert repos["octo/notes"]["workflows"] == []  # no pipeline: the UI hides it
+    assert repos["octo/locked"]["workflows"] is None  # unknown: the UI keeps it
 
 
 class FakeProviderForConnect:

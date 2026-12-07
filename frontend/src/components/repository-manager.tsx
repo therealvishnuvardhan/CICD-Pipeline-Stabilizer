@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   Eye,
   FolderGit2,
+  GitBranch,
   Link as LinkIcon,
   Lock,
   Search,
@@ -18,6 +19,9 @@ import { timeAgo } from "@/lib/format";
 type Filter = "all" | "watched" | "unwatched";
 
 const RUN_URL = /\/actions\/runs\/\d+/;
+
+/** Has a CI pipeline, or we couldn't tell (then it stays visible rather than silently disappearing). */
+const hasCi = (r: GitHubRepo) => r.workflows == null || r.workflows.length > 0;
 const PAGE = 12;
 
 const LANGUAGE_COLORS: Record<string, string> = {
@@ -187,6 +191,22 @@ function RepoTile({
         {repo.description || <span className="opacity-60">No description</span>}
       </p>
 
+      {repo.workflows && (
+        <div className="flex flex-wrap gap-1.5">
+          {repo.workflows.length === 0 ? (
+            <span className="chip border border-dashed border-line text-muted">No CI workflow</span>
+          ) : (
+            repo.workflows.slice(0, 3).map((w) => (
+              <span key={w} title={w} className="chip border border-line bg-inner font-mono text-[10.5px] font-medium">
+                <GitBranch className="size-3" aria-hidden="true" />
+                {w.split("/").pop()}
+              </span>
+            ))
+          )}
+          {repo.workflows.length > 3 && <span className="chip text-muted">+{repo.workflows.length - 3}</span>}
+        </div>
+      )}
+
       <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] font-semibold text-muted">
         {color && (
           <span className="inline-flex items-center gap-1.5">
@@ -224,6 +244,7 @@ export function RepositoryManager() {
   const [busy, setBusy] = useState<string | null>(null);
   const [now, setNow] = useState(0);
   const [limit, setLimit] = useState(PAGE);
+  const [showNoCi, setShowNoCi] = useState(false);
 
   const load = useCallback(() => {
     api
@@ -261,6 +282,7 @@ export function RepositoryManager() {
         html_url: `https://github.com/${c.full_name}`,
         connected_id: c.id,
         enabled: c.enabled,
+        workflows: null,
       }));
     return [...extra, ...listed];
   }, [github, connected]);
@@ -268,8 +290,12 @@ export function RepositoryManager() {
   const openCounts = useMemo(() => new Map(connected.map((c) => [c.id, c.open_incidents])), [connected]);
   const totalOpen = connected.reduce((n, c) => n + c.open_incidents, 0);
   const q = query.toLowerCase().trim();
+  // Only repositories with a pipeline are worth watching; watched ones always stay visible.
+  const withoutCi = rows.filter((r) => !r.enabled && !hasCi(r)).length;
+  const pipelineCount = rows.filter(hasCi).length;
   const matches = rows.filter(
     (r) =>
+      (showNoCi || r.enabled || hasCi(r)) &&
       (!q || `${r.full_name} ${r.description ?? ""} ${r.language ?? ""}`.toLowerCase().includes(q)) &&
       (filter === "all" || (filter === "watched" ? r.enabled : !r.enabled)),
   );
@@ -311,7 +337,7 @@ export function RepositoryManager() {
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
         <div className="grid grid-cols-3 gap-3 lg:grid-cols-1 lg:grid-rows-3">
           <Summary icon={Eye} label="Watching" value={github === null ? "–" : String(watchingCount)} accent />
-          <Summary icon={FolderGit2} label="On GitHub" value={github === null ? "–" : String(rows.length)} />
+          <Summary icon={GitBranch} label="With CI pipelines" value={github === null ? "–" : String(pipelineCount)} />
           <Summary icon={Siren} label="Open incidents" value={String(totalOpen)} />
         </div>
         <PasteLink onDone={load} />
@@ -378,7 +404,7 @@ export function RepositoryManager() {
       {others.length > 0 && (
         <section data-enter className="flex flex-col gap-3">
           <h2 className="eyebrow flex items-center gap-2">
-            <FolderGit2 className="size-3.5" aria-hidden="true" /> Not watched · {others.length}
+            <FolderGit2 className="size-3.5" aria-hidden="true" /> Ready to watch · {others.length}
           </h2>
           {tiles(others.slice(0, limit))}
           {others.length > limit && (
@@ -390,7 +416,22 @@ export function RepositoryManager() {
       )}
 
       {github !== null && matches.length === 0 && (
-        <div className="card p-10 text-center text-sm text-muted">No repositories match “{query}”.</div>
+        <div className="card p-10 text-center text-sm text-muted">
+          {q
+            ? `No repositories match “${query}”.`
+            : "None of your repositories has a GitHub Actions workflow yet. Add one under .github/workflows/."}
+        </div>
+      )}
+
+      {github !== null && withoutCi > 0 && (
+        <p className="text-center text-xs text-muted">
+          {showNoCi
+            ? `Showing ${withoutCi} repositories without a CI workflow.`
+            : `${withoutCi} repositories without a GitHub Actions workflow are hidden.`}{" "}
+          <button type="button" onClick={() => setShowNoCi(!showNoCi)} className="link">
+            {showNoCi ? "Hide them" : "Show them"}
+          </button>
+        </p>
       )}
 
       <p className="text-center text-[11px] text-muted">

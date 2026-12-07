@@ -12,6 +12,30 @@ import { useLiveEvents } from "@/lib/use-live-events";
 
 const CLOSED = new Set(["resolved", "rejected"]);
 
+const ERROR_HINTS: Record<string, [string, string?]> = {
+  llm_quota: ["LLM quota used up", "The free tier resets daily. Try again later or raise the limit in Google AI Studio."],
+  llm_unavailable: ["LLM unavailable", "Gemini kept returning errors after retries. Re-analyse in a few minutes."],
+  llm_bad_output: ["Unusable model answer", "Re-analysing usually fixes this."],
+  timeout: ["Timed out", "The analysis took longer than the configured limit."],
+  interrupted: ["Interrupted", "The worker stopped mid-analysis (restart or crash). Re-analyse to continue."],
+  github_auth: ["GitHub sign-in failed", "Check the token or GitHub App credentials in Settings."],
+  github_forbidden: ["GitHub refused access", "The token or app needs access to this repository."],
+  github_not_found: ["Not found on GitHub"],
+  github_unavailable: ["GitHub unavailable", "GitHub returned server errors. Re-analyse shortly."],
+  network: ["Network error"],
+  internal: ["Internal error", "See the worker logs for details."],
+};
+
+function FailureNotice({ error, code }: { error: string; code?: string }) {
+  const [title, hint] = (code && ERROR_HINTS[code]) || [code];
+  return (
+    <p className="mt-3 rounded-xl border border-coral/40 bg-coral/10 p-3 text-sm text-coral">
+      <span className="font-semibold">Analysis failed{title ? ` · ${title}` : ""}.</span> {error}
+      {hint && <span className="mt-1 block text-xs text-coral/80">{hint}</span>}
+    </p>
+  );
+}
+
 export function IncidentDetail({ id }: { id: string }) {
   const [incident, setIncident] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -139,7 +163,7 @@ export function IncidentDetail({ id }: { id: string }) {
           </p>
         )}
         {notice && <p className="mt-3 text-sm text-muted">{notice}</p>}
-        {analysis?.error && <p className="mt-3 text-sm text-coral">Analysis failed: {analysis.error}</p>}
+        {analysis?.error && <FailureNotice error={analysis.error} code={analysis.error_code} />}
         {incident.status === "rejected" && (
           <p className="mt-3 text-sm text-muted">
             Rejected{analysis?.rejection_reason ? `: ${analysis.rejection_reason}` : "."} Re-analyse to try again.

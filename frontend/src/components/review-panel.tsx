@@ -11,10 +11,61 @@ const PatchEditor = dynamic(() => import("@/components/patch-editor"), {
 });
 
 const VALIDATION: Record<string, [string, string]> = {
-  applies: ["✓ applies cleanly to the failing commit", "text-teal"],
-  verified: ["✓ verified in sandbox", "text-teal"],
-  failed: ["✗ does not apply", "text-coral"],
+  verified: ["Verified", "border-teal/40 bg-teal/10 text-teal"],
+  failed: ["Still failing", "border-coral/40 bg-coral/10 text-coral"],
+  applies: ["Applies cleanly", "border-line text-muted"],
+  skipped: ["Not validated", "border-line text-muted"],
+  error: ["Validation error", "border-ochre/40 bg-ochre/10 text-ochre"],
 };
+
+type Validation = {
+  status?: string;
+  summary?: string;
+  mode?: string;
+  failed_step?: string | null;
+  duration?: number | null;
+  image?: string | null;
+  notes?: string[];
+};
+
+function validationStyle(status: string): [string, string] {
+  return VALIDATION[status] ?? [status, "border-line text-muted"];
+}
+
+function ValidationBlock({ patch }: { patch: Patch }) {
+  const v = (patch.rationale.validation ?? {}) as Validation;
+  const status = v.status ?? patch.validation_status;
+  const [label, style] = validationStyle(status);
+  const confidence = typeof patch.rationale.confidence === "number" ? patch.rationale.confidence : null;
+  const where = v.mode === "ci" ? "real CI on a temporary branch" : v.image ? `sandbox · ${v.image}` : null;
+  const step = v.failed_step ? `'${v.failed_step}'` : "the failing step";
+  return (
+    <div className="flex flex-col gap-2 rounded-xl border border-line p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${style}`}>{label}</span>
+        {v.summary && <span className="text-xs">{v.summary}</span>}
+        {confidence != null && (
+          <span className="ml-auto text-xs text-muted" title="Model confidence combined with the validation result">
+            confidence {Math.round(confidence * 100)}%
+          </span>
+        )}
+      </div>
+      {(where || v.notes?.length) && (
+        <p className="font-mono text-[11px] text-muted">{[where, ...(v.notes ?? [])].filter(Boolean).join(" · ")}</p>
+      )}
+      {patch.validation_output && (
+        <details>
+          <summary className="cursor-pointer text-xs text-muted hover:text-ink">
+            {status === "failed" ? `Output of ${step}` : "Run output"}
+          </summary>
+          <pre className="mt-2 max-h-72 overflow-auto rounded-lg bg-black/40 p-3 font-mono text-[11px] leading-relaxed text-ink/80">
+            {patch.validation_output}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+}
 
 const PATCH_STATUS: Record<Patch["status"], string> = {
   proposed: "awaiting review",
@@ -90,11 +141,6 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
     );
   }
 
-  const [validationLabel, validationStyle] = VALIDATION[patch.validation_status] ?? [
-    patch.validation_status,
-    "text-muted",
-  ];
-
   return (
     <section data-enter className="flex flex-col gap-3 card p-5">
       <div className="flex flex-wrap items-center gap-3">
@@ -124,7 +170,9 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
         {patch.risk_level && (
           <span className={`text-xs ${risky ? "font-medium text-coral" : "text-muted"}`}>risk: {patch.risk_level}</span>
         )}
-        <span className={`text-xs ${validationStyle}`}>{validationLabel}</span>
+        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${validationStyle(patch.validation_status)[1]}`}>
+          {validationStyle(patch.validation_status)[0]}
+        </span>
         <span className="ml-auto text-xs text-muted">
           {patch.files_changed.length} file(s) · {patch.model}
         </span>
@@ -147,6 +195,8 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
       ) : (
         <DiffView diff={patch.diff} />
       )}
+
+      <ValidationBlock patch={patch} />
 
       {typeof patch.rationale.test_plan === "string" && (
         <p className="text-xs text-muted">

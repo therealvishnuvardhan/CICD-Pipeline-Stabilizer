@@ -21,7 +21,7 @@ def gemini_chat_model(model: str) -> ChatGoogleGenerativeAI:
         model=model,
         google_api_key=_api_key(),
         temperature=get_settings().llm_temperature,
-        max_retries=3,  # back-off on 429 / 5xx; a shared Redis rate limiter is added in Phase 2
+        max_retries=1,  # retries and back-off are handled by the runtime (app/llm/runtime.py)
     )
 
 

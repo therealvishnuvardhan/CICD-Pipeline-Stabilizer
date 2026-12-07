@@ -29,6 +29,9 @@ def _settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]
     monkeypatch.setenv("GITHUB_TOKEN", "")
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("DATABASE_URL", "sqlite://")
+    monkeypatch.setenv("VALIDATION_MODE", "off")  # tests that validate pass their own fake sandbox
+    monkeypatch.setenv("GITHUB_MAX_RETRIES", "0")
+    monkeypatch.setenv("LLM_MAX_RETRIES", "0")
     monkeypatch.setenv(
         "LANGSMITH_TRACING", "false"
     )  # tests never send traces  # tests use SQLite and an in-memory agent checkpointer

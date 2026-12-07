@@ -1,7 +1,7 @@
 """Celery application. Redis is the broker: the API enqueues, workers do the slow work."""
 
 from celery import Celery
-from celery.signals import setup_logging
+from celery.signals import setup_logging, worker_ready
 
 from app.config import get_settings
 from app.log import configure_logging
@@ -26,6 +26,11 @@ if settings.poll_interval_seconds > 0:
         "poll-failed-runs": {"task": "runs.poll", "schedule": float(settings.poll_interval_seconds)},
         "refresh-pull-requests": {"task": "prs.refresh", "schedule": float(settings.poll_interval_seconds)},
     }
+celery_app.conf.beat_schedule = {
+    **(celery_app.conf.beat_schedule or {}),
+    "reap-stuck-incidents": {"task": "incidents.reap_stuck", "schedule": 600.0},
+    "sandbox-status": {"task": "system.sandbox_status", "schedule": 600.0},
+}
 
 
 configure_tracing()
@@ -34,3 +39,8 @@ configure_tracing()
 @setup_logging.connect
 def _configure_worker_logging(**_: object) -> None:
     configure_logging(settings.log_level, settings.log_json)
+
+
+@worker_ready.connect
+def _report_sandbox(**_: object) -> None:
+    celery_app.send_task("system.sandbox_status")

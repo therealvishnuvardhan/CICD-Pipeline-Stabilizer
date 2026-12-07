@@ -110,6 +110,8 @@ export type GitHubRepo = {
   html_url: string | null;
   connected_id: string | null;
   enabled: boolean;
+  /** GitHub Actions workflow files; null when GitHub would not say. */
+  workflows: string[] | null;
 };
 
 export type Me = { auth_enabled: boolean; user: string | null };
@@ -130,6 +132,14 @@ export type SettingsView = {
     pr_label: string;
   };
   patch_policy: { max_files: number; max_changed_lines: number; max_attempts: number; max_tool_calls: number };
+  validation?: {
+    mode: "sandbox" | "ci" | "off";
+    sandbox_available: boolean | null;
+    timeout_seconds: number;
+    memory: string;
+    cpus: number;
+    network: boolean;
+  };
   sign_in: { enabled: boolean; allowed_users: number };
   notifications: { configured: boolean };
   tracing: { langsmith: boolean; project: string };
@@ -157,6 +167,7 @@ export type Analysis = {
   suggested_action?: string;
   steps?: { node: string; message: string; at: string }[];
   error?: string;
+  error_code?: string;
   pr_error?: string;
   awaiting_review?: boolean;
   needs_code_change?: boolean;

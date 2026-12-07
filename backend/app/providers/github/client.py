@@ -1,15 +1,20 @@
-"""GitHub implementation of the CI and VCS provider interfaces (read side; writes arrive in Phase 3)."""
+"""GitHub implementation of the CI and VCS provider interfaces."""
 
 import base64
 import re
+import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
 import httpx
 
 from app.config import get_settings
+from app.log import get_logger
 from app.providers.base import JobInfo, RepoRef, RunInfo
 from app.providers.github.auth import get_token
+
+log = get_logger(__name__)
 
 RUN_URL_RE = re.compile(
     r"^https?://github\.com/(?P<owner>[\w.-]+)/(?P<name>[\w.-]+)/actions/runs/(?P<run_id>\d+)"
@@ -59,8 +64,14 @@ def run_info_from_payload(run: dict[str, Any]) -> RunInfo:
 
 
 class GitHubClient:
-    def __init__(self, installation_id: int | None = None, transport: httpx.BaseTransport | None = None):
+    def __init__(
+        self,
+        installation_id: int | None = None,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
         self._installation_id = installation_id
+        self._sleep = sleep
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if token := get_token(installation_id):
             headers["Authorization"] = f"Bearer {token}"
@@ -94,11 +105,49 @@ class GitHubClient:
             raise GitHubError(res.status_code, message)
         return res
 
+    @staticmethod
+    def _rate_limited(res: httpx.Response) -> bool:
+        if res.status_code == 429:
+            return True
+        if res.status_code == 403:
+            return res.headers.get("x-ratelimit-remaining") == "0" or "rate limit" in res.text.lower()
+        return False
+
+    @staticmethod
+    def _wait_seconds(res: httpx.Response | None, attempt: int) -> float:
+        if res is not None:
+            if (after := res.headers.get("retry-after")) and after.isdigit():
+                return min(float(after), 60.0)
+            if (reset := res.headers.get("x-ratelimit-reset")) and reset.isdigit():
+                return min(max(float(reset) - time.time(), 1.0), 60.0)
+        return min(2.0**attempt, 30.0)
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """One API call with retries: rate limits for any method (the request was not processed), server
+        errors and network errors only for reads (a repeated POST could create things twice)."""
+        retries = get_settings().github_max_retries
+        safe = method in {"GET", "HEAD"}
+        for attempt in range(retries + 1):
+            try:
+                res = self._http.request(method, path, **kwargs)
+            except httpx.TransportError as exc:
+                if not safe or attempt == retries:
+                    raise
+                log.warning("github.retry", path=path, attempt=attempt + 1, error=str(exc)[:200])
+                self._sleep(self._wait_seconds(None, attempt))
+                continue
+            retryable = self._rate_limited(res) or (safe and res.status_code in {500, 502, 503, 504})
+            if not retryable or attempt == retries:
+                return self._check(res)
+            log.warning("github.retry", path=path, attempt=attempt + 1, status=res.status_code)
+            self._sleep(self._wait_seconds(res, attempt))
+        raise AssertionError("unreachable")
+
     def _get(self, path: str, **params: Any) -> httpx.Response:
-        return self._check(self._http.get(path, params=params or None))
+        return self._request("GET", path, params=params or None)
 
     def _send(self, method: str, path: str, body: dict[str, Any] | None = None) -> httpx.Response:
-        return self._check(self._http.request(method, path, json=body))
+        return self._request(method, path, json=body)
 
     # --- repositories ---------------------------------------------------------------------------
 
@@ -137,6 +186,23 @@ class GitHubClient:
                 "html_url": r.get("html_url"),
             }
             for r in repos[:limit]
+        ]
+
+    def download_archive(self, repo: RepoRef, ref: str) -> bytes:
+        """The repository tree at `ref` as a tar.gz (redirects to codeload, which accepts the signed URL)."""
+        return self._request("GET", f"/repos/{repo.full_name}/tarball/{ref}", timeout=120).content
+
+    def list_workflows(self, full_name: str) -> list[str]:
+        """Active GitHub Actions workflow files of a repository (e.g. ".github/workflows/ci.yml").
+
+        GitHub's own managed workflows (Pages deploys, Dependabot, Copilot) live under "dynamic/" and are
+        skipped: they are not the project's pipeline.
+        """
+        data = self._get(f"/repos/{full_name}/actions/workflows", per_page=100).json()
+        return [
+            w["path"]
+            for w in data.get("workflows", [])
+            if w.get("state") == "active" and not str(w.get("path", "")).startswith("dynamic/")
         ]
 
     # --- CI -------------------------------------------------------------------------------------
@@ -248,6 +314,14 @@ class GitHubClient:
             if exc.status != 422:  # 422 = already exists
                 raise
             self._send("PATCH", f"/repos/{repo.full_name}/git/refs/heads/{branch}", {"sha": sha, "force": True})
+
+    def delete_branch(self, repo: RepoRef, branch: str) -> None:
+        """Remove one of the tool's own branches (e.g. a temporary validation branch)."""
+        try:
+            self._send("DELETE", f"/repos/{repo.full_name}/git/refs/heads/{branch}")
+        except GitHubError as exc:
+            if exc.status not in {404, 422}:  # already gone
+                raise
 
     def find_open_pull_request(self, repo: RepoRef, head_branch: str) -> dict[str, Any] | None:
         prs = self._get(f"/repos/{repo.full_name}/pulls", head=f"{repo.owner}:{head_branch}", state="open").json()

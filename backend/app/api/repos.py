@@ -1,8 +1,11 @@
 """Repositories: connect, list, enable/disable, and analyse a run by URL."""
 
+import threading
+import time
 import uuid
 from collections.abc import Callable
-from typing import Annotated
+from concurrent.futures import ThreadPoolExecutor
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
@@ -12,9 +15,12 @@ from app.api.schemas import AnalyzeUrlRequest, GitHubRepoOut, RepositoryCreate, 
 from app.auth import current_actor
 from app.db.models import Incident, Repository
 from app.db.session import get_db
+from app.log import get_logger
 from app.providers import get_provider
 from app.providers.github.client import GitHubClient, GitHubError, parse_repo, parse_run_url
 from app.services.ingest import CLOSED_STATUSES, upsert_repository
+
+log = get_logger(__name__)
 
 router = APIRouter(prefix="/api", tags=["repositories"])
 
@@ -30,12 +36,50 @@ def get_run_enqueuer() -> RunEnqueuer:
     return enqueue
 
 
+# Workflow lists per (repo, last push): adding a workflow is a push, so a new push_at invalidates the entry.
+_WORKFLOW_CACHE: dict[tuple[str, str | None], tuple[float, list[str] | None]] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL = 600.0
+
+
+def _workflows_for(client: GitHubClient, repos: list[dict[str, Any]]) -> dict[str, list[str] | None]:
+    """Workflow files of each repository, fetched in parallel; None where GitHub refused (unknown)."""
+    now = time.monotonic()
+    result: dict[str, list[str] | None] = {}
+    missing = []
+    with _CACHE_LOCK:
+        for r in repos:
+            hit = _WORKFLOW_CACHE.get((r["full_name"], r.get("pushed_at")))
+            if hit and now - hit[0] < _CACHE_TTL:
+                result[r["full_name"]] = hit[1]
+            else:
+                missing.append(r)
+
+    def fetch(r: dict[str, Any]) -> tuple[dict[str, Any], list[str] | None]:
+        try:
+            return r, client.list_workflows(r["full_name"])
+        except GitHubError as exc:
+            log.info("github.workflows_unreadable", repo=r["full_name"], status=exc.status)
+            return r, None
+
+    if missing:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fetched = list(pool.map(fetch, missing))
+        with _CACHE_LOCK:
+            for r, workflows in fetched:
+                result[r["full_name"]] = workflows
+                if workflows is not None:
+                    _WORKFLOW_CACHE[(r["full_name"], r.get("pushed_at"))] = (now, workflows)
+    return result
+
+
 @router.get("/github/repos", response_model=list[GitHubRepoOut])
 def github_repos(db: Annotated[Session, Depends(get_db)]) -> list[GitHubRepoOut]:
-    """Repositories the configured GitHub token can see, marked if already connected."""
+    """Repositories the configured GitHub token can see, with their CI workflows, marked if already connected."""
     client = GitHubClient()
     try:
         available = client.list_accessible_repos()
+        workflows = _workflows_for(client, available)
     except GitHubError as exc:
         code = status.HTTP_503_SERVICE_UNAVAILABLE if exc.status in {401, 403} else status.HTTP_502_BAD_GATEWAY
         raise HTTPException(code, f"Could not list repositories from GitHub: {exc}") from exc
@@ -47,7 +91,14 @@ def github_repos(db: Annotated[Session, Depends(get_db)]) -> list[GitHubRepoOut]
     out = []
     for r in available:
         repo = connected.get(r["full_name"].lower())
-        out.append(GitHubRepoOut(**r, connected_id=repo.id if repo else None, enabled=bool(repo and repo.enabled)))
+        out.append(
+            GitHubRepoOut(
+                **r,
+                connected_id=repo.id if repo else None,
+                enabled=bool(repo and repo.enabled),
+                workflows=workflows.get(r["full_name"]),
+            )
+        )
     return out
 
 

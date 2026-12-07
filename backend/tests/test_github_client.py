@@ -138,3 +138,15 @@ def test_check_runs_fall_back_to_actions_when_checks_permission_is_missing(monke
             {"name": "CI", "status": "completed", "conclusion": "success"},
             {"name": "Lint", "status": "in_progress", "conclusion": None},
         ]
+
+
+def test_list_workflows_skips_github_managed_and_disabled() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"total_count": 3, "workflows": [
+            {"path": ".github/workflows/ci.yml", "state": "active"},
+            {"path": ".github/workflows/old.yml", "state": "disabled_manually"},
+            {"path": "dynamic/pages/pages-build-deployment", "state": "active"},
+        ]})  # fmt: skip
+
+    client = GitHubClient(transport=httpx.MockTransport(handler))
+    assert client.list_workflows("octo/app") == [".github/workflows/ci.yml"]

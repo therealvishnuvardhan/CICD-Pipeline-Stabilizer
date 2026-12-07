@@ -53,6 +53,24 @@ class Settings(BaseSettings):
     patch_max_files: int = 5
     patch_max_changed_lines: int = 200
 
+    # Patch validation (Phase 4): "sandbox" re-runs the failing step in Docker, "ci" uses a temporary
+    # branch and the real CI, "off" only checks that the patch applies.
+    validation_mode: Literal["sandbox", "ci", "off"] = "sandbox"
+    sandbox_timeout_seconds: int = 600
+    sandbox_memory: str = "2g"
+    sandbox_cpus: float = 2.0
+    sandbox_network: bool = True  # installing dependencies needs it
+    sandbox_cache: bool = True  # share pip/npm caches between sandbox runs (named Docker volumes)
+    sandbox_max_repo_mb: int = 200
+    ci_validation_timeout_seconds: int = 1200
+    ci_validation_start_timeout_seconds: int = 180
+    ci_validation_poll_seconds: float = 20
+
+    # Reliability
+    llm_max_retries: int = 4  # retries on Gemini 429 / 5xx, with back-off
+    github_max_retries: int = 3  # retries on GitHub 5xx, rate limits and network errors
+    analysis_time_limit_seconds: int = 1800  # an analysis (incl. sandbox runs) is stopped after this
+
     # Pull requests
     pr_label: str = "ci-stabilizer"
 

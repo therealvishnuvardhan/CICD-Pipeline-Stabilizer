@@ -6,14 +6,16 @@ tool-calling loop). Keeping this interface tiny means tests can script an LLM wi
 The production runtime adds what the free tier needs:
 - a requests-per-minute limiter shared by all workers through Redis,
 - a cache for identical structured calls,
-- token accounting per incident.
+- token accounting per incident,
+- retries with back-off on 429 / 5xx / timeouts, and clear errors when the quota is used up.
 """
 
 import contextlib
 import hashlib
 import json
+import random
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol, TypeVar
 
 import redis
@@ -22,11 +24,38 @@ from langchain_core.tools import BaseTool
 from pydantic import BaseModel
 
 from app.config import get_settings
+from app.errors import (
+    LLMQuotaExceededError,
+    LLMUnavailableError,
+    is_quota_exhausted,
+    is_transient_llm_error,
+    retry_after_seconds,
+)
 from app.llm import ModelTier, get_chat_model
 from app.log import get_logger
 
 T = TypeVar("T", bound=BaseModel)
 log = get_logger(__name__)
+
+
+def with_retries[R](call: Callable[[], R], what: str, sleep: Callable[[float], None] = time.sleep) -> R:
+    """Run an LLM call, retrying transient failures with exponential back-off (capped at 60 s per wait)."""
+    retries = get_settings().llm_max_retries
+    for attempt in range(retries + 1):
+        try:
+            return call()
+        except Exception as exc:
+            if is_quota_exhausted(exc):
+                raise LLMQuotaExceededError(str(exc)[:500]) from exc
+            if not is_transient_llm_error(exc):
+                raise
+            if attempt == retries:
+                raise LLMUnavailableError(f"{type(exc).__name__} after {retries + 1} attempts: {exc}"[:500]) from exc
+            jitter = random.uniform(0, 1)  # noqa: S311 (back-off jitter, not security)
+            wait = min(retry_after_seconds(exc) or 2 ** (attempt + 1) + jitter, 60.0)
+            log.warning("llm.retry", call=what, attempt=attempt + 1, wait_seconds=round(wait, 1), error=str(exc)[:200])
+            sleep(wait)
+    raise AssertionError("unreachable")
 
 
 class AgentLLM(Protocol):
@@ -117,9 +146,13 @@ class LangChainRuntime:
             except redis.RedisError:
                 pass
 
-        self._limiter.acquire(model)
         runnable = get_chat_model(tier).with_structured_output(schema, include_raw=True)
-        out: Any = runnable.invoke(list(messages))
+
+        def call() -> Any:
+            self._limiter.acquire(model)
+            return runnable.invoke(list(messages))
+
+        out: Any = with_retries(call, schema.__name__)
         self.tokens_used += _usage_tokens(out.get("raw"))
         parsed = out.get("parsed")
         if parsed is None:
@@ -136,8 +169,13 @@ class LangChainRuntime:
     ) -> AIMessage:
         model = _model_name(tier)
         self.model_names.add(model)
-        self._limiter.acquire(model)
-        reply = get_chat_model(tier).bind_tools(list(tools)).invoke(list(messages))
+        bound = get_chat_model(tier).bind_tools(list(tools))
+
+        def call() -> Any:
+            self._limiter.acquire(model)
+            return bound.invoke(list(messages))
+
+        reply = with_retries(call, "tool_step")
         self.tokens_used += _usage_tokens(reply)
         assert isinstance(reply, AIMessage)
         return reply

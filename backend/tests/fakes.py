@@ -1,5 +1,7 @@
 """An in-memory provider standing in for GitHub in tests."""
 
+import io
+import tarfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -23,8 +25,17 @@ class FakeProvider:
     pulls: dict[int, dict[str, Any]] = field(default_factory=dict)
     check_runs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     reruns: list[int] = field(default_factory=list)
+    deleted_branches: list[str] = field(default_factory=list)
 
-    def add_failed_run(self, run_id: int, log: str, job_name: str = "test", attempt: int = 1, sha: str = "abc") -> None:
+    def add_failed_run(
+        self,
+        run_id: int,
+        log: str,
+        job_name: str = "test",
+        attempt: int = 1,
+        sha: str = "abc",
+        step_name: str = "Test",
+    ) -> None:
         self.runs[run_id] = RunInfo(
             run_id=run_id,
             run_attempt=attempt,
@@ -38,7 +49,7 @@ class FakeProvider:
             workflow_path=".github/workflows/ci.yml",
         )
         job_id = run_id * 10
-        self.jobs[run_id] = [JobInfo(job_id, job_name, "failure", "Test", f"https://github.com/x/job/{job_id}")]
+        self.jobs[run_id] = [JobInfo(job_id, job_name, "failure", step_name, f"https://github.com/x/job/{job_id}")]
         self.logs[job_id] = log
 
     # CIProvider
@@ -84,6 +95,16 @@ class FakeProvider:
     def compare(self, repo: RepoRef, base: str, head: str) -> str:
         return ""
 
+    def download_archive(self, repo: RepoRef, ref: str) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for path, content in self.ref_files.get(ref, self.files).items():
+                data = content.encode()
+                info = tarfile.TarInfo(f"{repo.owner}-{repo.name}-{ref[:7]}/{path}")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
     def rerun_failed_jobs(self, repo: RepoRef, run_id: int) -> None:
         self.reruns.append(run_id)
 
@@ -98,6 +119,10 @@ class FakeProvider:
 
     def set_branch(self, repo: RepoRef, branch: str, sha: str) -> None:
         self.branches[branch] = sha
+
+    def delete_branch(self, repo: RepoRef, branch: str) -> None:
+        self.branches.pop(branch, None)
+        self.deleted_branches.append(branch)
 
     def find_open_pull_request(self, repo: RepoRef, head_branch: str) -> dict[str, Any] | None:
         return next((p for p in self.pulls.values() if p["head"]["ref"] == head_branch and p["state"] == "open"), None)

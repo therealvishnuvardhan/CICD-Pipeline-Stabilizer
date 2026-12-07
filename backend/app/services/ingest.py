@@ -106,6 +106,11 @@ def ingest_run(
         return result
 
     info: RunInfo = provider.get_run(ref, run_id)
+    if info.branch and info.branch.startswith("stabilizer/"):
+        # The tool's own fix / validation branches: tracked through their pull request, never as incidents.
+        result.skipped = "run on a stabilizer branch"
+        session.commit()
+        return result
     if info.conclusion not in FAILED_CONCLUSIONS:
         result.skipped = f"run conclusion is {info.conclusion!r}"
         session.commit()
