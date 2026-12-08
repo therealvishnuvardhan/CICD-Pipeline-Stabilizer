@@ -3,7 +3,7 @@
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, events, health, incidents, repos, reviews, webhooks
+from app.api import auth, events, health, incidents, insights, repos, reviews, webhooks
 from app.auth import current_actor
 from app.config import get_settings
 from app.log import configure_logging
@@ -29,6 +29,7 @@ def create_app() -> FastAPI:
     app.include_router(repos.router, dependencies=signed_in)
     app.include_router(incidents.router, dependencies=signed_in)
     app.include_router(reviews.router, dependencies=signed_in)
+    app.include_router(insights.router, dependencies=signed_in)
     app.include_router(auth.router)
     app.include_router(events.router)
     return app

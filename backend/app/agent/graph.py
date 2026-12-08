@@ -54,6 +54,8 @@ class AgentState(TypedDict, total=False):
     run_id: int
     run_url: str | None
     base_branch: str  # the PR targets this branch (where the failure happened)
+    past_fixes: str | None  # Phase 5: accepted fixes of similar past incidents (few-shot examples)
+    known_flaky: str | None  # Phase 5: failing tests that passed on a re-run of the same commit before
     # output
     classification: dict[str, Any]
     recommendation: dict[str, Any]

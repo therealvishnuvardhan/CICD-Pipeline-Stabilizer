@@ -15,6 +15,7 @@ from app.db.models import FailureEvent, Incident, IncidentStatus, Repository
 from app.db.session import get_db
 from app.llm import llm_configured
 from app.services.ingest import CLOSED_STATUSES
+from app.services.repo_settings import budget_exceeded
 from app.storage import read_log
 
 router = APIRouter(prefix="/api", tags=["incidents"])
@@ -97,6 +98,9 @@ def analyze_incident(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Incident not found")
     if incident.status in {IncidentStatus.ANALYZING, IncidentStatus.APPROVED}:
         raise HTTPException(status.HTTP_409_CONFLICT, "This incident is already being worked on")
+    over = budget_exceeded(db, incident.repository)
+    if over:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, over)
     pr = next((p for p in incident.pull_requests if p.state in {"open", "merged"}), None)
     if pr is not None:
         # Re-analysing would diagnose the old failing commit again and propose the same fix a second time.

@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     gemini_rpm: int = 10  # requests per minute per model, shared by all workers (free-tier safe)
     llm_cache_ttl_seconds: int = 7 * 24 * 3600  # identical structured calls are answered from cache
 
+    # Learning (Phase 5): similar-incident search and few-shot examples from accepted fixes
+    embedding_provider: Literal["auto", "gemini", "local"] = "auto"  # auto: gemini when a key is set
+    gemini_embedding_model: str = "gemini-embedding-001"
+    memory_min_similarity: float = 0.75  # past fixes below this similarity are not shown to the agent
+    memory_examples: int = 2  # accepted fixes added to the prompt as examples
+    flaky_window_days: int = 30
+
     # Agent
     auto_analyze: bool = True  # analyse new incidents automatically when an LLM key is configured
     agent_max_tool_calls: int = 8

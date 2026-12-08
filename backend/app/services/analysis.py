@@ -17,15 +17,28 @@ from app.agent.graph import AgentDeps, AgentState, build_graph
 from app.agent.prompts import PROMPT_VERSION
 from app.agent.tools import RepoTools
 from app.config import get_settings
-from app.db.models import AuditLog, FailureEvent, Incident, IncidentStatus, PatchProposal, PatchStatus, PullRequest
+from app.db.models import (
+    AuditLog,
+    FailureEvent,
+    Incident,
+    IncidentStatus,
+    LLMUsage,
+    PatchProposal,
+    PatchStatus,
+    PullRequest,
+)
 from app.errors import describe_failure
 from app.events import publish
+from app.llm.embeddings import get_embedder
 from app.llm.runtime import AgentLLM
 from app.log import get_logger
 from app.notify import notify
 from app.providers.base import Provider, RepoRef
 from app.sandbox import make_validator, patch_confidence
+from app.services import memory
+from app.services.flaky import known_flaky_text
 from app.services.pull_requests import branch_name, open_pull_request, pr_body, pr_title
+from app.services.repo_settings import risk_allowed, settings_of
 from app.tracing import run_config
 from app.triage import excerpt_to_text
 
@@ -108,6 +121,44 @@ def _pr_opener(provider: Provider, ref: RepoRef) -> Any:
     return open_pr
 
 
+def _similar_search(sessions: sessionmaker[Session], exclude: uuid.UUID) -> Any:
+    def search(query: str) -> str:
+        with sessions() as s:
+            return memory.format_search(memory.search(s, get_embedder(), query, limit=5, exclude=exclude))
+
+    return search
+
+
+def _past_fixes(session: Session, failure: FailureEvent, incident_id: uuid.UUID) -> str | None:
+    """Accepted fixes of the most similar past incidents, as few-shot examples for the prompt."""
+    settings = get_settings()
+    text = memory.memory_text(failure.primary_error, failure.error_signature)
+    found = memory.search(
+        session, get_embedder(), text, limit=settings.memory_examples, outcomes=memory.ACCEPTED, exclude=incident_id
+    )
+    good = [s for s in found if s.score >= settings.memory_min_similarity]
+    return memory.format_examples(good) if good else None
+
+
+def _record_usage(sessions: sessionmaker[Session], incident_id: uuid.UUID, llm: AgentLLM, kind: str) -> None:
+    if not llm.tokens_used:
+        return
+    with sessions() as s:
+        inc = s.get(Incident, incident_id)
+        if inc is None:
+            return
+        s.add(
+            LLMUsage(
+                repository_id=inc.repository_id,
+                incident_id=incident_id,
+                kind=kind,
+                model=", ".join(sorted(llm.model_names))[:128] or None,
+                tokens=llm.tokens_used,
+            )
+        )
+        s.commit()
+
+
 def run_analysis(
     sessions: sessionmaker[Session],
     incident_id: uuid.UUID,
@@ -149,6 +200,10 @@ def run_analysis(
             "attempts": 0,
         }
         log_path = failure.log_path
+        with contextlib.suppress(Exception):  # history is an aid; never block an analysis on it
+            initial["known_flaky"] = known_flaky_text(session, repo.id, run.id, failure.job_name)
+        with contextlib.suppress(Exception):
+            initial["past_fixes"] = _past_fixes(session, failure, incident_id)
     publish("incident.updated", incident_id=incident_id)
     progress = _Progress(sessions, incident_id, [])
 
@@ -168,7 +223,14 @@ def run_analysis(
                 if green and green.commit_sha != run.commit_sha:
                     base_ref = green.commit_sha
 
-        tools = RepoTools(provider=provider, repo=ref, ref=run.commit_sha, log_path=log_path, base_ref=base_ref)
+        tools = RepoTools(
+            provider=provider,
+            repo=ref,
+            ref=run.commit_sha,
+            log_path=log_path,
+            base_ref=base_ref,
+            similar=_similar_search(sessions, incident_id),
+        )
         graph = build_graph(
             AgentDeps(
                 llm=llm,
@@ -184,7 +246,9 @@ def run_analysis(
             final: AgentState = compiled.invoke(initial, config)
             paused = "human_review" in compiled.get_state(config).next
     except Exception as exc:
+        _record_usage(sessions, incident_id, llm, "analyze")
         return _fail(sessions, incident_id, progress.steps, exc)
+    _record_usage(sessions, incident_id, llm, "analyze")
     return _persist(sessions, incident_id, final, paused, progress.steps, llm)
 
 
@@ -207,7 +271,9 @@ def resume_analysis(
         steps = list((incident.analysis or {}).get("steps", []))
         log_path = incident.failures[0].log_path if incident.failures else None
     progress = _Progress(sessions, incident_id, steps)
-    tools = RepoTools(provider=provider, repo=ref, ref="", log_path=log_path)
+    tools = RepoTools(
+        provider=provider, repo=ref, ref="", log_path=log_path, similar=_similar_search(sessions, incident_id)
+    )
     graph = build_graph(
         AgentDeps(
             llm=llm,
@@ -238,7 +304,9 @@ def resume_analysis(
                 raise AnalysisError("This analysis is not waiting for review. Re-analyse the incident.")
             paused = "human_review" in compiled.get_state(config).next
     except Exception as exc:
+        _record_usage(sessions, incident_id, llm, "review")
         return _fail(sessions, incident_id, progress.steps, exc, review=review)
+    _record_usage(sessions, incident_id, llm, "review")
     return _persist(sessions, incident_id, final, paused, progress.steps, llm, review=review)
 
 
@@ -320,7 +388,9 @@ def _persist(
             select(PatchProposal).where(PatchProposal.incident_id == incident_id).order_by(PatchProposal.version.desc())
         ).first()
 
+        failure = incident.failures[0] if incident.failures else None
         if pr and review:
+            memory.set_outcome(session, incident_id, "approved")
             approved = session.get(PatchProposal, uuid.UUID(str(review["patch_id"])))
             if approved is not None:
                 approved.status = PatchStatus.APPROVED
@@ -382,11 +452,40 @@ def _persist(
                         tokens_used=llm.tokens_used,
                     )
                 )
+                policy = settings_of(incident.repository)
+                if not risk_allowed(policy, patch["risk_level"]):
+                    session.flush()
+                    newest = session.scalars(
+                        select(PatchProposal)
+                        .where(PatchProposal.incident_id == incident_id)
+                        .order_by(PatchProposal.version.desc())
+                    ).first()
+                    assert newest is not None
+                    newest.rationale = {
+                        **newest.rationale,
+                        "policy": (
+                            f"This is a {patch['risk_level']}-risk patch and {incident.repository.full_name} only "
+                            f"allows {policy.max_risk}-risk patches to become pull requests. Apply it by hand, "
+                            "or change the repository's risk policy."
+                        ),
+                    }
                 verdict = {"verified": "verified", "failed": "NOT passing"}.get(validation_status, "unverified")
                 notification = (
                     f"Patch ready for review ({c['category']}, {verdict}) in "
                     f"{incident.repository.full_name}: {incident.summary}",
                     f"/incidents/{incident_id}",
+                )
+            with contextlib.suppress(Exception):
+                memory.remember(
+                    session,
+                    incident,
+                    get_embedder(),
+                    error=failure.primary_error if failure else None,
+                    signature=failure.error_signature if failure else None,
+                    fix_summary=(patch or {}).get("explanation") or detail.get("suggested_action"),
+                    fix_diff=(patch or {}).get("diff"),
+                    files=(patch or {}).get("files_changed", []),
+                    outcome="proposed" if patch else "recommended",
                 )
             session.add(
                 AuditLog(

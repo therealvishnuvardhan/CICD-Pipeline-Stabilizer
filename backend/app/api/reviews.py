@@ -13,7 +13,7 @@ from app.agent.patching import PatchError, build_patch
 from app.api.schemas import AuditOut
 from app.auth import current_actor
 from app.config import get_settings
-from app.db.models import Approval, AuditLog, Incident, IncidentStatus, PatchProposal, PatchStatus
+from app.db.models import Approval, AuditLog, Incident, IncidentStatus, Outcome, PatchProposal, PatchStatus
 from app.db.session import get_db
 from app.events import publish
 from app.llm import llm_configured
@@ -21,6 +21,8 @@ from app.providers import get_provider
 from app.providers.base import RepoRef
 from app.providers.github.client import GitHubError
 from app.sandbox.status import sandbox_status
+from app.services.memory import close_incident
+from app.services.repo_settings import risk_allowed, settings_of
 from app.tracing import tracing_enabled
 
 router = APIRouter(prefix="/api", tags=["review"])
@@ -70,6 +72,13 @@ def review_incident(
     if body.decision == "approve":
         if proposed is None:
             raise HTTPException(status.HTTP_409_CONFLICT, "There is no proposed patch to approve")
+        policy = settings_of(incident.repository)
+        if not risk_allowed(policy, proposed.risk_level):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"This {proposed.risk_level}-risk patch is above the repository's risk policy "
+                f"(max {policy.max_risk}). Apply it by hand or change the policy in the repository settings.",
+            )
         if body.files:
             settings = get_settings()
             originals = {f["path"]: f["original"] for f in proposed.files}
@@ -124,6 +133,7 @@ def review_incident(
             proposed.status = PatchStatus.REJECTED
         incident.status = IncidentStatus.REJECTED
         incident.analysis = {**analysis, "rejected_by": actor, "rejection_reason": body.feedback}
+        close_incident(db, incident, Outcome.PATCH_REJECTED)
         db.commit()
         publish("incident.updated", incident_id=incident_id)
         return {"status": "rejected"}
@@ -156,6 +166,7 @@ def resolve_incident(incident_id: uuid.UUID, db: Db, actor: Actor) -> dict[str, 
     if incident is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Incident not found")
     incident.status = IncidentStatus.RESOLVED
+    close_incident(db, incident, Outcome.RESOLVED_MANUALLY)
     db.add(AuditLog(actor=actor, action="incident.resolved", target=str(incident_id), details={}))
     db.commit()
     publish("incident.updated", incident_id=incident_id)

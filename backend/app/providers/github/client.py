@@ -1,8 +1,10 @@
 """GitHub implementation of the CI and VCS provider interfaces."""
 
 import base64
+import io
 import re
 import time
+import zipfile
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -21,6 +23,11 @@ RUN_URL_RE = re.compile(
     r"(?:/(?:job|attempts)/(?P<sub>\d+))?/?(?:[?#].*)?$"
 )
 REPO_RE = re.compile(r"^(?:https?://github\.com/)?(?P<owner>[\w.-]+)/(?P<name>[\w.-]+?)(?:\.git)?/?$")
+
+
+REPORT_ARTIFACT = re.compile(r"junit|test|report|results", re.IGNORECASE)
+MAX_REPORT_ARTIFACT_BYTES = 20_000_000  # compressed artifact size
+MAX_REPORT_BYTES = 10_000_000  # uncompressed XML read per run
 
 
 class GitHubError(RuntimeError):
@@ -368,3 +375,24 @@ class GitHubClient:
 
     def rerun_failed_jobs(self, repo: RepoRef, run_id: int) -> None:
         self._send("POST", f"/repos/{repo.full_name}/actions/runs/{run_id}/rerun-failed-jobs")
+
+    def get_test_reports(self, repo: RepoRef, run_id: int) -> list[tuple[str, str]]:
+        """JUnit XML files from the run's artifacts whose name suggests test results (junit, test, report)."""
+        data = self._get(f"/repos/{repo.full_name}/actions/runs/{run_id}/artifacts", per_page=50).json()
+        reports: list[tuple[str, str]] = []
+        budget = MAX_REPORT_BYTES
+        for a in data.get("artifacts", []):
+            if a.get("expired") or not REPORT_ARTIFACT.search(a.get("name", "")):
+                continue
+            if a.get("size_in_bytes", 0) > MAX_REPORT_ARTIFACT_BYTES:
+                continue
+            raw = self._get(f"/repos/{repo.full_name}/actions/artifacts/{a['id']}/zip").content
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for info in zf.infolist():
+                    if not info.filename.endswith(".xml") or info.file_size > budget:
+                        continue
+                    text = zf.read(info).decode("utf-8", "replace")
+                    if "<testsuite" in text:
+                        reports.append((a["name"], text))
+                        budget -= info.file_size
+        return reports

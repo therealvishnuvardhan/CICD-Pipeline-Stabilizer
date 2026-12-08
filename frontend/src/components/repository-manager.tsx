@@ -10,9 +10,11 @@ import {
   Lock,
   Search,
   Siren,
+  SlidersHorizontal,
   type LucideIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { RepoSettingsDialog } from "@/components/repo-settings-dialog";
 import { api, type GitHubRepo, type Repository } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
 
@@ -151,12 +153,14 @@ function RepoTile({
   now,
   busy,
   onToggle,
+  onSettings,
 }: {
   repo: GitHubRepo;
   openIncidents: number;
   now: number;
   busy: boolean;
   onToggle: () => void;
+  onSettings?: () => void;
 }) {
   const [owner, name] = repo.full_name.split("/");
   const color = repo.language ? (LANGUAGE_COLORS[repo.language] ?? "var(--muted)") : null;
@@ -184,6 +188,17 @@ function RepoTile({
             />
           </a>
         </div>
+        {onSettings && (
+          <button
+            type="button"
+            onClick={onSettings}
+            aria-label={`Settings for ${repo.full_name}`}
+            title="Repository policy"
+            className="rounded-full p-1.5 text-muted transition hover:bg-inner hover:text-ink"
+          >
+            <SlidersHorizontal className="size-4" aria-hidden="true" />
+          </button>
+        )}
         <WatchSwitch on={repo.enabled} busy={busy} label={`Watch ${repo.full_name}`} onClick={onToggle} />
       </div>
 
@@ -245,6 +260,7 @@ export function RepositoryManager() {
   const [now, setNow] = useState(0);
   const [limit, setLimit] = useState(PAGE);
   const [showNoCi, setShowNoCi] = useState(false);
+  const [editing, setEditing] = useState<GitHubRepo | null>(null);
 
   const load = useCallback(() => {
     api
@@ -327,6 +343,7 @@ export function RepositoryManager() {
           busy={busy === r.full_name}
           openIncidents={r.connected_id ? (openCounts.get(r.connected_id) ?? 0) : 0}
           onToggle={() => toggle(r)}
+          onSettings={r.connected_id && r.enabled ? () => setEditing(r) : undefined}
         />
       ))}
     </ul>
@@ -437,6 +454,9 @@ export function RepositoryManager() {
       <p className="text-center text-[11px] text-muted">
         Watched repositories are checked every few minutes. Add a webhook for instant detection (see the README).
       </p>
+      {editing?.connected_id && (
+        <RepoSettingsDialog repoId={editing.connected_id} name={editing.full_name} close={() => setEditing(null)} />
+      )}
     </div>
   );
 }

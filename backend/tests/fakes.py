@@ -26,6 +26,7 @@ class FakeProvider:
     check_runs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     reruns: list[int] = field(default_factory=list)
     deleted_branches: list[str] = field(default_factory=list)
+    test_reports: dict[int, list[tuple[str, str]]] = field(default_factory=dict)  # run id -> JUnit XML
 
     def add_failed_run(
         self,
@@ -104,6 +105,9 @@ class FakeProvider:
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
         return buf.getvalue()
+
+    def get_test_reports(self, repo: RepoRef, run_id: int) -> list[tuple[str, str]]:
+        return list(self.test_reports.get(run_id, []))
 
     def rerun_failed_jobs(self, repo: RepoRef, run_id: int) -> None:
         self.reruns.append(run_id)

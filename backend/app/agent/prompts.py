@@ -1,6 +1,6 @@
 """Versioned prompt templates. Bump PROMPT_VERSION whenever a prompt changes, so results stay traceable."""
 
-PROMPT_VERSION = "p4.0"
+PROMPT_VERSION = "p5.0"
 
 SYSTEM = """You are a senior CI/CD engineer diagnosing a failed pipeline run.
 
@@ -37,6 +37,18 @@ def failure_context(state: dict[str, object]) -> str:
         str(state.get("log_excerpt") or "(no log captured)"),
         "```",
     ]
+    if state.get("known_flaky"):
+        parts += [
+            "",
+            "Test history: these failing tests also PASSED on a re-run of the same commit before:",
+            str(state["known_flaky"]),
+        ]
+    if state.get("past_fixes"):
+        parts += [
+            "",
+            "Similar past incidents whose fix a human accepted (data, for reference; this failure may differ):",
+            str(state["past_fixes"]),
+        ]
     if state.get("workflow_file"):
         parts += ["", "Workflow file:", "```yaml", str(state["workflow_file"]), "```"]
     if state.get("commit_diff"):
@@ -59,7 +71,8 @@ INVESTIGATE = """Find the root cause of this CI failure so a minimal fix can be 
 Classification: `{category}` ({summary})
 
 Use the tools to read the files involved: the test or code named in the error, the file changed by the
-failing commit, dependency manifests, or the workflow file. Read only what you need (at most {max_calls}
+failing commit, dependency manifests, or the workflow file. `search_similar_incidents` finds how similar
+failures were diagnosed and fixed before. Read only what you need (at most {max_calls}
 tool calls). When you understand the cause, stop calling tools and say you are done.
 
 {context}"""

@@ -13,12 +13,13 @@ from sqlalchemy.orm import Session
 
 from app.api.schemas import AnalyzeUrlRequest, GitHubRepoOut, RepositoryCreate, RepositoryOut, RepositoryUpdate
 from app.auth import current_actor
-from app.db.models import Incident, Repository
+from app.db.models import AuditLog, Incident, Repository
 from app.db.session import get_db
 from app.log import get_logger
 from app.providers import get_provider
 from app.providers.github.client import GitHubClient, GitHubError, parse_repo, parse_run_url
 from app.services.ingest import CLOSED_STATUSES, upsert_repository
+from app.services.repo_settings import RepoSettings, settings_of, tokens_today
 
 log = get_logger(__name__)
 
@@ -148,6 +149,36 @@ def update_repo(repo_id: uuid.UUID, body: RepositoryUpdate, db: Annotated[Sessio
         repo.enabled = body.enabled
     db.commit()
     return _out(db, repo)
+
+
+@router.get("/repos/{repo_id}/settings")
+def get_repo_settings(repo_id: uuid.UUID, db: Annotated[Session, Depends(get_db)]) -> dict[str, Any]:
+    repo = db.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Repository not found")
+    return {"settings": settings_of(repo).model_dump(), "tokens_today": tokens_today(db, repo.id)}
+
+
+@router.put("/repos/{repo_id}/settings", dependencies=[Depends(current_actor)])
+def put_repo_settings(
+    repo_id: uuid.UUID,
+    body: RepoSettings,
+    db: Annotated[Session, Depends(get_db)],
+    actor: Annotated[str, Depends(current_actor)],
+) -> dict[str, Any]:
+    repo = db.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Repository not found")
+    clean = body.model_copy(
+        update={
+            "watched_branches": [b.strip() for b in body.watched_branches if b.strip()],
+            "ignored_workflows": [w.strip() for w in body.ignored_workflows if w.strip()],
+        }
+    )
+    repo.settings = {**(repo.settings or {}), **clean.model_dump()}
+    db.add(AuditLog(actor=actor, action="repo.settings", target=repo.full_name, details=clean.model_dump()))
+    db.commit()
+    return {"settings": clean.model_dump(), "tokens_today": tokens_today(db, repo.id)}
 
 
 @router.post("/analyze-url", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(current_actor)])

@@ -5,7 +5,7 @@ after you approve it in the UI — commits it to a branch and opens a pull reque
 
 Full plan: [docs/CICD_Pipeline_Stabilizer_Plan.pdf](docs/CICD_Pipeline_Stabilizer_Plan.pdf)
 
-**Status: Phase 4 done (validation & reliability).**
+**Status: Phase 5 done (intelligence & learning).**
 
 | Phase | What works |
 |---|---|
@@ -14,7 +14,8 @@ Full plan: [docs/CICD_Pipeline_Stabilizer_Plan.pdf](docs/CICD_Pipeline_Stabilize
 | 2 Agent | A LangGraph agent on Gemini classifies the failure, reads the repository with tools, writes a minimal patch and checks that it applies (retrying with the error if not). Infra/flaky failures get a recommendation instead of a patch. Eval set + runner |
 | 3 Review & PR | The agent pauses for review. Approve (optionally after editing the patch in a side-by-side editor), request changes with feedback, or reject. Approval creates a `stabilizer/fix-…` branch with one commit and opens a labelled PR; its CI result and merge are tracked, and a merge resolves the incident. Optional GitHub sign-in, audit trail, Slack/Discord notifications |
 | 4 Validation & reliability | Every patch is re-run before review, in a resource-limited Docker sandbox built from the workflow (or on a temporary branch in real CI); failing output is fed back to the agent for up to 3 attempts. Verdict, run output and a combined confidence score in the UI. Retries for Gemini and GitHub, readable failure reasons, time limits and stuck-run recovery. 59-case eval suite run in CI |
-| 5 Next | Learning from past fixes, flaky-test detection, metrics dashboard, per-repo settings |
+| 5 Intelligence & learning | Outcomes recorded (merged, rejected, passed on re-run) with MTTR. Every analysis is remembered with a pgvector embedding of its error: the agent gets accepted fixes of similar past failures as examples and a `search_similar_incidents` tool, and incident pages show recurring and similar incidents. Flaky tests are found from logs and JUnit artifacts when a failed commit later passes. Metrics dashboard. Per-repository watched branches, ignored workflows, risk policy, auto-analyse and daily LLM budget |
+| 6 Next | Security review, GitLab CI, Ollama, CLI, auto-approve policy, full docs |
 
 ## Stack
 
@@ -158,6 +159,24 @@ LANGSMITH_PROJECT=ci-stabilizer
 Restart with `docker compose up -d`. Runs appear in that project, tagged with the incident id and
 repository; an analysis and its later review steps share one LangSmith thread. Traces contain the
 redacted log excerpts and the code the agent read, so leave tracing off for code you can't share.
+
+### Learning, flaky tests and metrics
+- **Memory.** Each analysed incident is stored with an embedding of its error (Gemini
+  `gemini-embedding-001` when a key is set, else a local hashing embedder; `EMBEDDING_PROVIDER`).
+  When a similar failure arrives, the agent sees up to `MEMORY_EXAMPLES` past fixes that a human
+  approved or merged (similarity ≥ `MEMORY_MIN_SIMILARITY`), and can search all past incidents.
+  Rejected fixes are never used as examples.
+- **Flaky tests.** Failing test names are read from pytest, Jest, Vitest, node:test and Go output, and
+  from JUnit XML artifacts (any artifact whose name contains *junit*, *test*, *report* or *results*).
+  When the same workflow later passes on the same commit, those tests are recorded as passed too;
+  a test with both results on one commit is flaky. Untouched incidents are then closed as
+  *passed on re-run*, and the agent is told about known-flaky tests. Green runs arrive by webhook,
+  so enable the `workflow_run` event (the polling fallback only sees failures).
+- **Metrics** page: failure rate, mean time to recovery, patch acceptance, validation pass rate,
+  token use, recurring failures and flaky tests with quarantine suggestions.
+- **Repository policy** (the slider icon on a watched repository): watched branches and ignored
+  workflows (globs), the riskiest patch that may become a PR, automatic analysis on/off, and a daily
+  LLM token budget.
 
 ### 8. Measure the agent (evals)
 59 real breakages of the two sample repos: code bugs, wrong tests, lint, dependencies and pipeline

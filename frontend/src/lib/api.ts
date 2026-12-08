@@ -14,6 +14,7 @@ export type Repository = {
   installation_id: number | null;
   created_at: string;
   open_incidents: number;
+  settings?: Partial<RepoSettings>;
 };
 
 export type Run = {
@@ -154,6 +155,8 @@ export type IncidentSummary = {
   occurrences: number;
   created_at: string;
   last_seen_at: string;
+  outcome?: string | null;
+  resolved_at?: string | null;
   repository: Repository;
   latest_failure: Failure | null;
 };
@@ -174,6 +177,9 @@ export type Analysis = {
   rejection_reason?: string;
   model?: string;
   tokens_used?: number;
+  notice?: string;
+  finished_at?: string;
+  passed_on_rerun?: { run_url: string | null; at: string };
 };
 
 export type IncidentDetail = IncidentSummary & {
@@ -247,9 +253,101 @@ export const api = {
     request<{ status: string }>(`/api/incidents/${id}/review`, { method: "POST", body: JSON.stringify(body) }),
   rerun: (id: string) => request<{ status: string }>(`/api/incidents/${id}/rerun`, { method: "POST" }),
   resolve: (id: string) => request<{ status: string }>(`/api/incidents/${id}/resolve`, { method: "POST" }),
+  metrics: (days: number, repoId?: string) =>
+    request<Metrics>(`/api/metrics?${new URLSearchParams({ days: String(days), ...(repoId ? { repo_id: repoId } : {}) })}`),
+  flakyTests: (days: number, repoId?: string) =>
+    request<FlakyTest[]>(
+      `/api/flaky-tests?${new URLSearchParams({ days: String(days), ...(repoId ? { repo_id: repoId } : {}) })}`,
+    ),
+  related: (id: string) => request<Related>(`/api/incidents/${id}/related`),
+  repoSettings: (id: string) => request<RepoSettingsResponse>(`/api/repos/${id}/settings`),
+  saveRepoSettings: (id: string, body: RepoSettings) =>
+    request<RepoSettingsResponse>(`/api/repos/${id}/settings`, { method: "PUT", body: JSON.stringify(body) }),
   me: () => request<Me>("/auth/me"),
   settings: () => request<SettingsView>("/api/settings"),
   loginUrl: `${API_URL}/auth/login`,
   logoutUrl: `${API_URL}/auth/logout`,
   logUrl: (failureId: string) => `${API_URL}/api/failures/${failureId}/log`,
 };
+
+// --- Phase 5: learning, flaky tests, metrics, repository policy -----------------------------------
+
+export type DailyPoint = { date: string; runs: number; failures: number; incidents: number; tokens: number };
+
+export type Metrics = {
+  days: number;
+  runs: { total: number; failed: number; failure_rate: number | null };
+  incidents: {
+    total: number;
+    open: number;
+    by_category: Record<string, number>;
+    by_outcome: Record<string, number>;
+  };
+  mttr_hours: { median: number | null; mean: number | null; fixed_by_pr_median: number | null; resolved: number };
+  reviews: {
+    approved: number;
+    rejected: number;
+    regenerated: number;
+    acceptance_rate: number | null;
+    prs_opened: number;
+    prs_merged: number;
+  };
+  validation: { verified: number; failed: number; not_validated: number; pass_rate: number | null };
+  tokens: { total: number; per_incident: number | null };
+  flaky_tests: number;
+  recurring: {
+    fingerprint: string;
+    failures: number;
+    incidents: number;
+    error: string;
+    latest_incident_id: string | null;
+    repo: string | null;
+  }[];
+  daily: DailyPoint[];
+};
+
+export type FlakyTest = {
+  repository_id: string;
+  repo: string;
+  test_name: string;
+  framework: string | null;
+  workflow_name: string;
+  job_name: string;
+  failures: number;
+  flips: number;
+  score: number;
+  last_failed_at: string;
+  quarantine: string;
+};
+
+export type Related = {
+  recurring: {
+    id: string;
+    status: string;
+    outcome: string | null;
+    category: string | null;
+    summary: string | null;
+    created_at: string;
+  }[];
+  similar: {
+    incident_id: string;
+    repo: string;
+    score: number;
+    category: string | null;
+    root_cause: string | null;
+    fix_summary: string | null;
+    files: string[];
+    outcome: string;
+    created_at: string;
+  }[];
+};
+
+export type RepoSettings = {
+  watched_branches: string[];
+  ignored_workflows: string[];
+  max_risk: "low" | "medium" | "high";
+  daily_token_budget: number;
+  auto_analyze: boolean | null;
+};
+
+export type RepoSettingsResponse = { settings: RepoSettings; tokens_today: number };

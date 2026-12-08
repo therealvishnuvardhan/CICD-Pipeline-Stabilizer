@@ -2,6 +2,7 @@
 
 import fnmatch
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -33,6 +34,7 @@ class RepoTools:
     ref: str
     log_path: str | None = None
     base_ref: str | None = None  # last green commit, for diff_since_last_green
+    similar: Callable[[str], str] | None = None  # Phase 5: search of past incidents
     files_read: dict[str, str] = field(default_factory=dict)
     calls: list[str] = field(default_factory=list)
     _tree: list[str] | None = None
@@ -130,15 +132,26 @@ class RepoTools:
         start, end = max(1, start_line), min(len(lines), end_line, start_line + 300)
         return _numbered("\n".join(lines[start - 1 : end]), start)
 
+    def search_similar_incidents(self, query: str) -> str:
+        """Find past CI failures similar to `query` (an error message or a short description), with their
+        root cause, fix and whether a human accepted it."""
+        self.calls.append(f"search_similar_incidents {query[:80]}")
+        if self.similar is None:
+            return "Incident history is not available."
+        try:
+            return self.similar(query)
+        except Exception as exc:
+            return f"Search failed: {exc}"
+
     def as_langchain_tools(self) -> list[BaseTool]:
-        return [
-            StructuredTool.from_function(fn)
-            for fn in (
-                self.read_file,
-                self.list_files,
-                self.grep,
-                self.get_commit_diff,
-                self.diff_since_last_green,
-                self.read_log_lines,
-            )
+        fns: list[Callable[..., str]] = [
+            self.read_file,
+            self.list_files,
+            self.grep,
+            self.get_commit_diff,
+            self.diff_since_last_green,
+            self.read_log_lines,
         ]
+        if self.similar is not None:
+            fns.append(self.search_similar_incidents)
+        return [StructuredTool.from_function(fn) for fn in fns]

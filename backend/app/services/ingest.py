@@ -17,9 +17,12 @@ from app.db.models import AuditLog, FailureEvent, Incident, IncidentStatus, Pipe
 from app.events import publish
 from app.log import get_logger
 from app.providers.base import CIProvider, RepoRef, RunInfo
+from app.services.flaky import record_test_results
+from app.services.repo_settings import settings_of, skip_reason
 from app.storage import log_key, save_log
 from app.triage import triage_log
 from app.triage.extract import fingerprint
+from app.triage.testresults import parse_failed_tests, parse_junit
 
 log = get_logger(__name__)
 
@@ -111,6 +114,11 @@ def ingest_run(
         result.skipped = "run on a stabilizer branch"
         session.commit()
         return result
+    reason = skip_reason(settings_of(repo), info.branch, info.workflow_name, info.workflow_path)
+    if reason:
+        result.skipped = reason
+        session.commit()
+        return result
     if info.conclusion not in FAILED_CONCLUSIONS:
         result.skipped = f"run conclusion is {info.conclusion!r}"
         session.commit()
@@ -193,6 +201,13 @@ def ingest_run(
                 redactions=triage.redactions,
             )
         )
+        record_test_results(session, repo, run, job.name, parse_failed_tests(triage.clean_log))
+
+    try:  # JUnit XML report artifacts, when the workflow uploads them
+        for artifact, xml in provider.get_test_reports(ref, run_id):
+            record_test_results(session, repo, run, artifact, [t for t in parse_junit(xml) if t.outcome == "failed"])
+    except Exception as exc:
+        log.info("ingest.test_reports_unavailable", error=str(exc)[:200])
 
     session.add(
         AuditLog(

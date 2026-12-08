@@ -9,11 +9,12 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import AuditLog, Incident, IncidentStatus, PullRequest
+from app.db.models import AuditLog, Incident, IncidentStatus, Outcome, PullRequest
 from app.events import publish
 from app.log import get_logger
 from app.notify import notify
 from app.providers.base import Provider, RepoRef
+from app.services.memory import close_incident, set_outcome
 
 log = get_logger(__name__)
 
@@ -65,9 +66,11 @@ def refresh_pull_request(session: Session, provider: Provider, pr: PullRequest) 
         pr.closed_at = datetime.now(UTC)
         if merged:
             incident.status = IncidentStatus.RESOLVED
+            close_incident(session, incident, Outcome.FIXED_BY_PR)
             notify(f"Fix merged for {repo.full_name}: {pr.url}", link)
         else:
             incident.status = IncidentStatus.AWAITING_REVIEW  # the reviewer can regenerate or close it
+            set_outcome(session, incident.id, "closed")
             incident.analysis = {
                 **(incident.analysis or {}),
                 "pr_error": "The pull request was closed without merging.",

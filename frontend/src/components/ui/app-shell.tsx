@@ -3,6 +3,7 @@
 import { useGSAP } from "@gsap/react";
 import { gsap } from "gsap";
 import {
+  BarChart3,
   Bell,
   ChevronRight,
   FolderGit2,
@@ -53,6 +54,14 @@ const VIEWS: View[] = [
     icon: FolderGit2,
     prompt: "Find a repository…",
     description: "Your GitHub repositories and which ones are watched",
+  },
+  {
+    href: "/metrics",
+    label: "Metrics",
+    short: "Metrics",
+    icon: BarChart3,
+    prompt: "Jump to…",
+    description: "Failure rate, recovery time, patch acceptance and flaky tests",
   },
   {
     href: "/settings",

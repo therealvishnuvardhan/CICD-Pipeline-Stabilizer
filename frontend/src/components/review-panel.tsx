@@ -91,6 +91,7 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
   const canRegenerate = incident.status === "awaiting_review" && incident.analysis?.awaiting_review === true;
   const edited = patch ? patch.files.filter((f) => edits[f.path] !== undefined && edits[f.path] !== f.updated) : [];
   const risky = patch?.risk_level === "high";
+  const policy = typeof patch?.rationale.policy === "string" ? patch.rationale.policy : null;
 
   const submit = async (body: ReviewDecision) => {
     setBusy(true);
@@ -198,6 +199,10 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
 
       <ValidationBlock patch={patch} />
 
+      {policy && (
+        <p className="rounded-xl border border-ochre/40 bg-ochre/10 p-3 text-sm text-ochre">{policy}</p>
+      )}
+
       {typeof patch.rationale.test_plan === "string" && (
         <p className="text-xs text-muted">
           <span className="font-medium">Test plan:</span> {patch.rationale.test_plan}
@@ -212,7 +217,12 @@ export function ReviewPanel({ incident, onChanged }: { incident: IncidentDetail;
 
       {reviewable && mode !== "feedback" && mode !== "reject" && (
         <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-          <button onClick={approve} disabled={busy} className="btn btn-success">
+          <button
+            onClick={approve}
+            disabled={busy || !!policy}
+            title={policy ?? undefined}
+            className="btn btn-success"
+          >
             {edited.length
               ? `Approve with my edits (${edited.length} file${edited.length > 1 ? "s" : ""})`
               : "Approve & open PR"}

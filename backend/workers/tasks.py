@@ -14,10 +14,12 @@ from app.llm import llm_configured
 from app.log import get_logger
 from app.providers import get_provider
 from app.providers.base import RepoRef
-from app.providers.github.client import GitHubError
+from app.providers.github.client import GitHubError, run_info_from_payload
+from app.services.flaky import record_green_run
 from app.services.ingest import FAILED_CONCLUSIONS, ingest_run, upsert_repository
 from app.services.pr_status import open_pull_requests, refresh_pull_request
 from app.services.pull_requests import is_fix_branch
+from app.services.repo_settings import budget_exceeded, settings_of, skip_reason
 from workers.celery_app import celery_app
 
 log = get_logger(__name__)
@@ -88,6 +90,10 @@ def process_webhook_delivery(self: Any, delivery_pk: str) -> dict[str, Any] | No
                 owner, name = failure["repo"].split("/", 1)
                 installation_id = (delivery.payload.get("installation") or {}).get("id")
                 ingest_failed_run.delay("github", owner, name, failure["run_id"], installation_id)
+            elif _is_green(delivery.payload):
+                record_green_run_task.delay(
+                    delivery.payload["repository"]["full_name"], delivery.payload["workflow_run"]
+                )
             else:
                 log.info("workflow_run.ignored", action=delivery.action)
         elif delivery.event in {"installation", "installation_repositories"} and delivery.action in {
@@ -118,9 +124,8 @@ def ingest_failed_run(
     client = get_provider(provider, installation_id)
     try:
         result = ingest_run(session, client, RepoRef(provider, owner, name), run_id, installation_id)
-        if result.created and llm_configured() and get_settings().auto_analyze:
-            for incident_id in result.created:
-                analyze_incident.delay(str(incident_id))
+        if result.created and llm_configured():
+            _auto_analyze(session, result.created)
         return {
             "skipped": result.skipped,
             "created": [str(i) for i in result.created],
@@ -139,6 +144,52 @@ def ingest_failed_run(
     finally:
         client.close()
         session.close()
+
+
+def _is_green(payload: dict[str, Any]) -> bool:
+    run = payload.get("workflow_run") or {}
+    return payload.get("action") == "completed" and run.get("conclusion") == "success" and bool(run.get("head_sha"))
+
+
+def _auto_analyze(session: Any, incident_ids: list[uuid.UUID]) -> None:
+    """Queue analysis for new incidents, following the repository's auto-analyse setting and LLM budget."""
+    for incident_id in incident_ids:
+        incident = session.get(Incident, incident_id)
+        if incident is None:
+            continue
+        repo = incident.repository
+        enabled = settings_of(repo).auto_analyze
+        if not (get_settings().auto_analyze if enabled is None else enabled):
+            continue
+        over = budget_exceeded(session, repo)
+        if over:
+            incident.analysis = {**(incident.analysis or {}), "notice": over}
+            session.commit()
+            publish("incident.updated", incident_id=incident_id)
+            log.info("analysis.budget_exceeded", repo=repo.full_name)
+            continue
+        analyze_incident.delay(str(incident_id))
+
+
+@celery_app.task(name="runs.record_green")
+def record_green_run_task(full_name: str, run_payload: dict[str, Any]) -> int:
+    """A workflow passed: counts towards the failure rate, and a green re-run of a failed commit marks its
+    failed tests as flaky. Only for connected repositories."""
+    info = run_info_from_payload(run_payload)
+    if info.branch and info.branch.startswith("stabilizer/"):
+        return 0
+    owner, name = full_name.split("/", 1)
+    with get_sessionmaker()() as session:
+        repo = session.scalar(select(Repository).where(Repository.owner == owner, Repository.name == name))
+        if repo is None or not repo.enabled:
+            return 0
+        if skip_reason(settings_of(repo), info.branch, info.workflow_name, info.workflow_path):
+            return 0
+        affected = record_green_run(session, repo, info)
+        session.commit()
+    for incident_id in affected:
+        publish("incident.updated", incident_id=incident_id)
+    return len(affected)
 
 
 @celery_app.task(name="runs.poll")

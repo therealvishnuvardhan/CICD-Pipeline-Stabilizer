@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { CategoryBadge, StatusBadge } from "@/components/badges";
 import { LogExcerpt } from "@/components/log-excerpt";
 import { PullRequestPanel, ReviewHistory } from "@/components/pull-request-panel";
+import { RelatedIncidents } from "@/components/related-incidents";
 import { ReviewPanel } from "@/components/review-panel";
 import { api, ApiError, type IncidentDetail as Detail } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
@@ -163,6 +164,26 @@ export function IncidentDetail({ id }: { id: string }) {
           </p>
         )}
         {notice && <p className="mt-3 text-sm text-muted">{notice}</p>}
+        {analysis?.notice && !working && <p className="mt-3 text-sm text-ochre">{analysis.notice}</p>}
+        {analysis?.passed_on_rerun && (
+          <p className="mt-3 rounded-xl border border-line p-3 text-sm">
+            <span className="font-semibold">Passed on a re-run of the same commit.</span>{" "}
+            <span className="text-muted">
+              The code did not change, so this failure was flaky or an infrastructure blip
+              {analysis.passed_on_rerun.run_url && (
+                <>
+                  {" "}
+                  (
+                  <a href={analysis.passed_on_rerun.run_url} target="_blank" rel="noreferrer" className="link">
+                    green run ↗
+                  </a>
+                  )
+                </>
+              )}
+              . Its failing tests now count towards their flaky score on the Metrics page.
+            </span>
+          </p>
+        )}
         {analysis?.error && <FailureNotice error={analysis.error} code={analysis.error_code} />}
         {incident.status === "rejected" && (
           <p className="mt-3 text-sm text-muted">
@@ -235,6 +256,8 @@ export function IncidentDetail({ id }: { id: string }) {
         </div>
         {failure && <LogExcerpt lines={failure.excerpt} />}
       </section>
+
+      <RelatedIncidents incidentId={incident.id} refreshKey={incident.analysis?.finished_at ?? ""} />
     </div>
   );
 }

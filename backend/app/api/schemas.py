@@ -22,6 +22,7 @@ class RepositoryOut(ORM):
     installation_id: int | None
     created_at: datetime
     open_incidents: int = 0
+    settings: dict[str, Any] = {}  # per-repository policy (app/services/repo_settings.py)
 
 
 class GitHubRepoOut(BaseModel):
@@ -143,6 +144,8 @@ class IncidentSummary(ORM):
     occurrences: int
     created_at: datetime
     last_seen_at: datetime
+    outcome: str | None = None
+    resolved_at: datetime | None = None
     repository: RepositoryOut
     latest_failure: FailureOut | None = None
 
